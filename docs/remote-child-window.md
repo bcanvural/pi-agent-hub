@@ -1,6 +1,6 @@
 # Remote Child-Session Window Design Sketch
 
-**Status:** child design sketch for [IV-0002](IV-0002-remote-child-window.md); active design specification.
+**Status:** child design sketch for [IV-0002](IV-0002-remote-child-window.md); active approved design specification.
 
 ## Summary
 
@@ -54,6 +54,7 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 
 ### 2. `compose` Mode (Native Prompting & Steering)
 - **Pre-Filtering:** Input flows through `handleEditingInput`'s carry buffer and discard budget to reassemble escape sequences before forwarding. Bypasses `composerText()`.
+- **Paste Capping:** Bracketed paste payloads are capped at `MAX_PASTE_BYTES = 64 * 1024` (64KB).
 - **Focus Management:** Hub sets `editor.focused = true` on entry and `false` on exit, enabling dynamic `borderAccent` and hardware `CURSOR_MARKER` placement.
 - **Editing:** Native cursor navigation, multiline wrapping (Shift+Enter), backspace, delete, undo, kill-ring (`Ctrl+K`/`Ctrl+Y`), word motions. Autocomplete is disabled; `getSelectListTheme()` satisfies theme options.
 - **Submission Interception:**
@@ -62,7 +63,7 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
   - Text is extracted via `editor.getExpandedText()` to expand bracketed paste markers (`[paste #1 +24 lines]`).
   - Length capped at `COMPOSER_MAX_CHARS` (8,000 chars); overflows are refused with draft preserved.
   - Hub calls `trySend(targetRow, text)`.
-  - On acceptance (`true`), calls `editor.addToHistory(text)`, `editor.setText("")`, deletes the conversation draft, and unfocuses to `nav`.
+  - On acceptance (`true`), appends to conversation's bounded history (50 entries / 64KB max), replaces `Editor` with a fresh rehydrated instance (purging undo/paste buffers), deletes conversation draft, and unfocuses to `nav`.
   - On refusal (`false`), draft is preserved intact.
 - **Focus Exit:**
   - `Esc` or `Ctrl+C`: Unfocus back to `nav` Mode (preserving unsubmitted draft in per-conversation draft map).
@@ -72,13 +73,21 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 - Single-line search input in bottom notice bar.
 - `\r`/`\n` executes filter; `\x1b`/`\x03` cancels search and restores roster.
 
+## Conversation Isolation & Memory Lifecycle
+
+1. **`effectiveConversationKey(row)`:** On tree workflow shells, resolves to operational child `meta.operationalRow` when present.
+2. **`activeConversationKey`:** Tracked continuously so background `refreshRuns()` scans never wipe active draft text.
+3. **Per-Conversation Editor Instances & LRU:** Caches `Editor` instances (`editors = new Map<string, Editor>()`) capped at 50 entries, pruned during `refreshRuns()` for vanished rows.
+4. **Bounded Prompt History:** Up to 50 newest prompts per conversation (max 64KB cumulative text).
+5. **Atomic Fallback Serialization:** Atomic `control/.lock` file created via `fs.openSync('wx')` with stale recovery serializes readdir count, tmp write, and rename.
+
 ## Layout & Budgeting Arithmetic
 
 1. **Total Height:** `height`.
 2. **Body Height:** `bodyHeight = height - 3 - hintsRow - statsRow - stripGap * 2`.
 3. **Right Pane Partitioning:**
    - Header & Reason: `headerLines = 1 + (reason ? 1 : 0)`.
-   - Target Indicator: 1 row.
+   - Target Indicator: 1 row (`Steer →`, `Resume →`, `Send → (unknown)`, `Parked`, `View-only`).
    - Scoped TUI Wrapper: `terminal.rows = 17`, bounding editor to 3–7 rows.
    - Editor Block: 3 rows (single-line draft) up to 7 rows (multiline draft).
    - Live Output Rail: `liveRailLines.length` (up to 6 lines).
