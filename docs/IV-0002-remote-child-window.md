@@ -1,7 +1,7 @@
 # IV-0002 — Native Remote Child Window in Agent Hub
 
 **Status:** experimental / in review  
-**Review status:** design: Pass 1 accepted with nits (`opencode-go/deepseek-v4-flash:max`, run `b386c917`); Pass 2 & 3 pending  
+**Review status:** design: Pass 1 & Pass 2 accepted (`opencode-go/deepseek-v4-flash:max`, `gemini-ws/vertex_ai/gemini-3.7-flash:high`); Pass 3 pending  
 **Root:** this document  
 **Scope:** side-by-side native Pi conversation and embedded prompt editor within `pi-agent-hub`
 
@@ -63,60 +63,69 @@ The hub is strictly a remote viewer and controller. It reads session, status, an
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Dual-Mode Focus & Keybinding System
+## State Machine & Mode Transition Matrix
 
-To ensure fluid interaction without modal collision, the overlay operates in two distinct focus states:
+The overlay operates in three distinct, mutually exclusive modes:
 
-### 1. Roster Mode (Navigation & Fleet Management)
-- **Selection:** `j`/`k` or `↑`/`↓` move the selected agent row in the left pane.
-- **View Modes:** `t` toggles flat roster vs hierarchy tree; `f` cycles scope (`session` → `project` → `machine`); `z` cycles panel size presets (50, 60, 80, 100).
-- **Transcript Scrolling:**
-  - `J` / `K`: Line-by-line scrolling of the conversation transcript.
-  - `u` / `d`: Half-page scrolling of the conversation transcript (`u` for scroll up, `d` for scroll down).
-  - `g` / `G`: Jump to top / tail of the conversation.
-- **Tool Expansion:** `x` toggles expansion of tool results and diffs.
-- **Lifecycle Actions:** `i` interrupts the active run; `D` stops the run with confirmation.
-- **Search:** `/` opens the roster filter input (`n`/`N` for match navigation).
-- **Focus Transition:** `Enter` or `s` switches focus to **Editor Mode**.
-- **Dismiss:** `q` or `Esc` closes the hub.
+| Mode | Visual Focus & Target | Input Routing | Mode Exit / Transitions |
+|---|---|---|---|
+| **`nav` (Roster Mode)** | Left Pane Roster / Hierarchy Tree cursor (`▸`) | Roster navigation keys (`j`/`k`, `t`, `f`, `z`, `x`, `i`, `D`, `o`, `y`, `r`, `n`/`N`); chat scrolling (`J`/`K`, `u`/`d`, `g`/`G`) | `Enter` or `s` enters `compose`; `/` enters `search`; `q`/`Esc` closes overlay (`this.done()`). |
+| **`search` (Filter Mode)** | Bottom Notice Bar: `find › [query]▌` | Direct single-line filter input (`searchInput`) | `\r`/`\n` executes filter and returns to `nav`; `\x1b`/`\x03` cancels search and returns to `nav`. |
+| **`compose` (Editor Mode)** | Right Pane Embedded `Editor` (`editor.focused = true`, dynamic `borderAccent`) | Raw reassembled sequences to `editor.handleInput(data)` (arrows, multiline Shift+Enter, kill-ring, paste) | `\x1b`/`\x03` unfocuses (`editor.focused = false`) to `nav` (draft kept); `\r`/`\n` validates and submits prompt. |
 
-### 2. Editor Mode (Prompting & Steering)
-- **Sequence Reassembly & Pre-Filtering:** Keystrokes pass through the hub's existing `handleEditingInput` carry buffer (`EDIT_CARRY_MAX`) and discard budget (`EDIT_DISCARD_MAX`) to ensure split escape sequences (e.g. `\x1b` then `[A`) are reassembled into complete tokens before reaching the Editor.
-- **Focus Flag Management:** The hub sets `editor.focused = true` on mode entry (enabling hardware `CURSOR_MARKER` emission) and `editor.focused = false` on mode exit.
-- **Editing Capabilities:** Full native cursor navigation (arrows, home/end, word-jumping), multiline wrapping, backspace, forward delete, and undo. Autocomplete is disabled without a provider; `getSelectListTheme()` satisfies theme requirements.
-- **Prompt Submission & Interception Model:**
-  - `Enter` is intercepted directly by the hub; `Editor.onSubmit` is intentionally not wired because the native component clears and trims buffers unconditionally before callbacks.
-  - If text is empty or whitespace-only, `Enter` exits Editor Mode and returns to Roster Mode.
-  - If text length exceeds `COMPOSER_MAX_CHARS` (8,000 characters), submission is refused with a notice and the draft is preserved.
-  - The hub evaluates the synchronous `trySend(targetRow, editor.getText())` gate.
-  - Only upon acceptance (`trySend` returns `true`), the hub calls `editor.addToHistory(text)`, clears the buffer via `editor.setText("")`, and displays the conversation-bound delivery notice.
-  - If `trySend` returns `false` (action busy, view-only, or multi-lane workflow shell), the draft buffer and cursor remain completely intact and a descriptive refusal notice is displayed.
-- **Focus Exit:**
-  - `Esc` or `Ctrl+C`: Intercepted pre-forwarding to return focus to **Roster Mode** while preserving any unsubmitted draft text.
-  - Prompt history is navigated natively inside the editor with `↑`/`↓` after text is added via `addToHistory`.
+## Input Pipeline & Pre-Filtering
+
+1. **Bare Escape & Interrupt Interception:**
+   - In Editor Mode, bare `\x1b` or `\x03` (Ctrl+C) is intercepted immediately before forwarding to unfocus the Editor and return to Roster Mode, preserving any drafted text.
+2. **Submission Interception & Paste Expansion:**
+   - Plain `\r` or `\n` without modifiers is intercepted by the Hub directly (`Editor.onSubmit` is intentionally not wired).
+   - The Hub reads `editor.getExpandedText()` to expand any bracketed paste markers (e.g. `[paste #1 +24 lines]`) into the actual full prompt content.
+   - If the expanded text is empty or whitespace-only, the Hub unfocuses to Roster Mode.
+   - If the text exceeds `COMPOSER_MAX_CHARS` (8,000 chars), submission is refused with a notice and the draft is preserved.
+   - The Hub calls the synchronous `trySend(targetRow, text)` gate.
+   - **On Acceptance (`trySend === true`):** The Hub calls `editor.addToHistory(text)`, clears the buffer via `editor.setText("")`, deletes the conversation's draft entry, unfocuses to Roster Mode, and displays the delivery notice.
+   - **On Refusal (`trySend === false`):** The Editor buffer, cursor, and draft remain completely untouched and a descriptive notice is displayed.
+3. **Split Escape Reassembly:**
+   - Data flows through the Hub's `handleEditingInput` carry buffer (`EDIT_CARRY_MAX`) and discard budget (`EDIT_DISCARD_MAX`) to reassemble split read chunks.
+   - Once reassembled, the raw key/sequence tokens (including arrow keys `\x1b[A`, Home/End, word motions `Alt+F`/`Alt+B`, kill-ring `Ctrl+K`/`Ctrl+Y`, undo `Ctrl+Z`, Shift+Enter `\x1b\r`, and bracketed paste `\x1b[200~...`) are forwarded directly to `editor.handleInput(token)`. `composerText()` is strictly bypassed in Editor Mode.
+
+## Per-Conversation Draft Caching
+
+To prevent accidental cross-agent prompt dispatch when inspecting different agent transcripts:
+- The Hub maintains `drafts = new Map<string, string>()` keyed by `conversationKey(row)` (`row.sessionFile ?? rowKey(row)`).
+- When changing selected rows (`select(key)`), the active text is saved: `if (oldKey) this.drafts.set(oldKey, this.editor.getText())`.
+- The new row's draft is loaded: `this.editor.setText(this.drafts.get(newKey) ?? "")`.
+- When a prompt is successfully sent, its draft entry is deleted.
 
 ## Exact Vertical Budget & Layout Arithmetic
 
-To maintain strict invariant 2 (exact frame heights with zero line wrapping or overflow):
-
-1. **Total Frame Height:** `height`
+1. **Total Frame Height:** `height` (computed from size preset 50/60/80/100 and terminal rows).
 2. **Fixed Frame Chrome (3 rows):**
    - Header row: 1 row
    - Action / Notice footer row: 1 row (renders conversation-bound delivery notices, action explain lines, or search input)
    - Keybinding hints footer row: 1 row
-3. **Pane Body Height:** `bodyHeight = height - 3`
+3. **Pane Body Height:** `bodyHeight = height - 3 - hintsRow - statsRow - stripGap * 2`.
 4. **Left Pane (Roster / Tree):** Emits exactly `bodyHeight` lines.
 5. **Right Pane (Conversation & Editor):**
-   - Header & reason lines: `headerLines = 1 + (reason.length > 0 ? 1 : 0)`
-   - Scoped TUI Wrapper: The hub supplies a scoped TUI wrapper to the Editor (implementing `terminal.rows` and `terminal.columns` without TS parameter properties).
+   - Header & Reason lines: `headerLines = 1 + (reason.length > 0 ? 1 : 0)`.
+   - Target Indicator line: 1 row (`Steer → <agent>...`).
+   - Scoped TUI Wrapper: The Hub wraps the Editor with virtualized dimensions `{ terminal: { rows: 17, columns: chatWidth } }`, ensuring `Math.max(5, Math.floor(17 * 0.3)) === 5` content rows.
    - Editor Block Height:
      - Single-line draft: 3 rows (1 content line + 2 borders).
      - Multiline draft: up to 7 rows (5 content lines + 2 borders).
-   - Live Output Rail Height: `liveRailLines.length` (when active tool is in-flight).
-   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`
-   - Chat Viewport Height: `viewHeight = Math.max(1, bodyHeight - headerLines - editorBlockHeight - liveRailLines.length - scrollIndicator)`
+   - Live Output Rail Height: `liveRailLines.length` (up to 6 lines when active tool is in-flight).
+   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`.
+   - Chat Viewport Height: `viewHeight = Math.max(1, bodyHeight - headerLines - 1 (target indicator) - editorBlockHeight - liveRailLines.length - scrollIndicator)`.
    - Right pane lines are padded to exactly `bodyHeight` lines.
-6. **Row Composition:** Every line is composed as `truncateToWidth(leftLine, listWidth) + " │ " + truncateToWidth(rightLine, chatWidth)` ensuring strictly `height` rows emitted.
+6. **Small Terminal Degradation Ladder (`bodyHeight < 12`):**
+   - Live output rail is shed first or capped to 2 lines when `bodyHeight < 12`.
+   - Error reason line (`why: ...`) is shed when `bodyHeight < 8`.
+   - Target indicator merges into the editor top border label when `bodyHeight < 10`.
+   - Editor block height is capped at `Math.min(7, Math.max(3, Math.floor(bodyHeight * 0.4)))`.
+   - Chat viewport preserves a strict floor of `viewHeight >= 2` rows.
+7. **Row Composition & Hardware Cursor (`CURSOR_MARKER`):**
+   - Every row is composed as `truncateToWidth(leftLine, listWidth) + " │ " + truncateToWidth(rightLine, chatWidth)`.
+   - `CURSOR_MARKER` (`\x1b_pi:c\x07`) emitted by `Editor.render()` is treated as zero-width by `visibleWidth` / `truncateToWidth` and lands at column `listWidth + 3 + editorCol`, allowing the host TUI to place the terminal cursor and IME candidate window accurately. `Editor.render()` lines are never passed through `sanitizeLine`.
 
 ## Invariants & Safety Rules
 
@@ -129,7 +138,7 @@ To maintain strict invariant 2 (exact frame heights with zero line wrapping or o
 
 | File | Planned Additions |
 |---|---|
-| `src/hub.ts` | Embedded `Editor` instance with scoped TUI wrapper, dual-mode focus state machine, pre-filtered sequence reassembly, vertical layout arithmetic, updated keybinding hints |
+| `src/hub.ts` | Embedded `Editor` instance with scoped TUI wrapper (`rows: 17`), 3-mode state machine (`nav`/`search`/`compose`), per-conversation draft map, split-escape reassembly, dynamic `borderColor` focus styling, vertical degradation ladder |
 | `src/session-view.ts` | Chat window rendering matching dynamic `viewHeight` budgets |
 | `src/rpc.ts` | Continued support for versioned steer/resume/interrupt/stop |
 | `src/control-files.ts` | Continued fallback inbox support |

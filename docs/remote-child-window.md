@@ -35,9 +35,9 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Dual-Mode Focus & Keybinding System
+## State Machine & Keybinding System
 
-### 1. Roster Mode (Fleet & Lineage Navigation)
+### 1. `nav` Mode (Fleet & Lineage Navigation)
 - `j` / `k` or `↑` / `↓`: Move cursor across agent rows in the left pane.
 - `t`: Toggle between flat list and hierarchy tree view.
 - `f`: Cycle discovery scope (`session` → `project` → `machine`).
@@ -48,44 +48,48 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 - `x`: Toggle tool call result / diff expansion.
 - `i`: Interrupt the active child process.
 - `D`: Stop the active child process with confirmation.
-- `/`: Open roster search filter (`n`/`N` for matches).
-- `Enter` or `s`: Switch focus to **Editor Mode**.
+- `/`: Open roster search filter (`n`/`N` for match navigation).
+- `Enter` or `s`: Switch focus to `compose` Mode.
 - `q` or `Esc`: Close `/hub` overlay.
 
-### 2. Editor Mode (Native Prompting & Steering)
-- **Pre-Filtering:** Input flows through `handleEditingInput`'s carry buffer and discard budget to reassemble escape sequences before forwarding.
-- **Focus Management:** Hub sets `editor.focused = true` on entry and `false` on exit.
-- **Editing:** Native cursor navigation, multiline wrapping, backspace, delete, undo. Autocomplete is disabled; `getSelectListTheme()` satisfies theme options.
+### 2. `compose` Mode (Native Prompting & Steering)
+- **Pre-Filtering:** Input flows through `handleEditingInput`'s carry buffer and discard budget to reassemble escape sequences before forwarding. Bypasses `composerText()`.
+- **Focus Management:** Hub sets `editor.focused = true` on entry and `false` on exit, enabling dynamic `borderAccent` and hardware `CURSOR_MARKER` placement.
+- **Editing:** Native cursor navigation, multiline wrapping (Shift+Enter), backspace, delete, undo, kill-ring (`Ctrl+K`/`Ctrl+Y`), word motions. Autocomplete is disabled; `getSelectListTheme()` satisfies theme options.
 - **Submission Interception:**
   - `Enter` is handled by the hub directly (no `onSubmit` wiring).
   - Empty or whitespace text on `Enter` exits Editor Mode.
+  - Text is extracted via `editor.getExpandedText()` to expand bracketed paste markers (`[paste #1 +24 lines]`).
   - Length capped at `COMPOSER_MAX_CHARS` (8,000 chars); overflows are refused with draft preserved.
-  - Hub calls `trySend(targetRow, editor.getText())`.
-  - On acceptance (`true`), calls `editor.addToHistory(text)` and `editor.setText("")`.
+  - Hub calls `trySend(targetRow, text)`.
+  - On acceptance (`true`), calls `editor.addToHistory(text)`, `editor.setText("")`, deletes the conversation draft, and unfocuses to `nav`.
   - On refusal (`false`), draft is preserved intact.
 - **Focus Exit:**
-  - `Esc` or `Ctrl+C`: Unfocus back to **Roster Mode** (preserving unsubmitted draft).
+  - `Esc` or `Ctrl+C`: Unfocus back to `nav` Mode (preserving unsubmitted draft in per-conversation draft map).
   - Native prompt history browsing with `↑`/`↓`.
 
-## Vertical Layout & Budgeting Arithmetic
+### 3. `search` Mode (Roster Filtering)
+- Single-line search input in bottom notice bar.
+- `\r`/`\n` executes filter; `\x1b`/`\x03` cancels search and restores roster.
 
-1. **Total Height:** `height`
-2. **Fixed Rows (3 rows):** Header (1), Action/Notice (1), Keybinding Footer (1).
-3. **Pane Body Height:** `bodyHeight = height - 3`.
-4. **Left Pane:** Emits exactly `bodyHeight` lines.
-5. **Right Pane:**
-   - Header & Reason: `headerLines = 1 + (reason ? 1 : 0)`
-   - Scoped TUI Wrapper: Provides budgeted `terminal.rows` and `terminal.columns` to `Editor`.
-   - Editor Block: 3 rows (single-line draft: 1 content + 2 borders) up to 7 rows (multiline: 5 content + 2 borders).
-   - Live Output Rail: `liveRailLines.length` (when following live tool execution).
-   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`
-   - Chat Viewport: `viewHeight = Math.max(1, bodyHeight - headerLines - editorBlockHeight - liveRailLines.length - scrollIndicator)`.
-   - Right pane padded to `bodyHeight` lines.
-6. **Composed Rows:** Joined with `│`, strictly matching `height` rows.
+## Layout & Budgeting Arithmetic
 
-## Safety & Invariants
-
-1. **Host Safety:** Foreign component execution and JSON parsing run in protected blocks; no uncaught exceptions.
-2. **Width & Height Budgets:** Every row in both columns is bounded by column width and truncated.
-3. **Read-Only Boundary:** The hub never mutates `session.jsonl` or `status.json`.
-4. **Honest Delivery:** Notices are bound to `conversationKey(row)` and state whether the message was delivered, queued, parked, view-only, or failed.
+1. **Total Height:** `height`.
+2. **Body Height:** `bodyHeight = height - 3 - hintsRow - statsRow - stripGap * 2`.
+3. **Right Pane Partitioning:**
+   - Header & Reason: `headerLines = 1 + (reason ? 1 : 0)`.
+   - Target Indicator: 1 row.
+   - Scoped TUI Wrapper: `terminal.rows = 17`, bounding editor to 3–7 rows.
+   - Editor Block: 3 rows (single-line draft) up to 7 rows (multiline draft).
+   - Live Output Rail: `liveRailLines.length` (up to 6 lines).
+   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`.
+   - Chat Viewport: `viewHeight = Math.max(1, bodyHeight - headerLines - 1 - editorBlockHeight - liveRailLines.length - scrollIndicator)`.
+4. **Degradation Ladder (`bodyHeight < 12`):**
+   - Live rail shed first when `bodyHeight < 12`.
+   - Reason line shed when `bodyHeight < 8`.
+   - Target indicator merges into editor top border when `bodyHeight < 10`.
+   - Editor block capped at `Math.min(7, Math.max(3, Math.floor(bodyHeight * 0.4)))`.
+   - Chat viewport floor `viewHeight >= 2`.
+5. **Row Composition & Hardware Cursor:**
+   - Composed with `truncateToWidth(left, listWidth) + " │ " + truncateToWidth(right, chatWidth)`.
+   - `CURSOR_MARKER` is preserved un-sanitized, landing at `listWidth + 3 + editorCol`.
