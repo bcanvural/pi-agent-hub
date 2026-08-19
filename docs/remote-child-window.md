@@ -29,7 +29,9 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 │                              │ Can you check if the error boundary handles ENOENT?█ │
 │                              │ ──────────────────────────────────────────────────── │
 ├──────────────────────────────┴──────────────────────────────────────────────────────┤
-│ j/k select · Enter edit · U/D scroll · i interrupt · D stop · / search · q close    │
+│ s steers the running child · i interrupt · D stop · o cwd · y copy path             │
+├─────────────────────────────────────────────────────────────────────────────────────┤
+│ j/k select · Enter edit · u/d scroll · i interrupt · D stop · / search · q close    │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -39,53 +41,47 @@ The child agent remains an independent, isolated Pi process. The hub acts as a h
 - `j` / `k` or `↑` / `↓`: Move cursor across agent rows in the left pane.
 - `t`: Toggle between flat list and hierarchy tree view.
 - `f`: Cycle discovery scope (`session` → `project` → `machine`).
-- `z`: Cycle hub panel size (`normal` → `wide` → `max` → `compact`).
+- `z`: Cycle hub panel size presets (`50`, `60`, `80`, `100`).
 - `J` / `K`: Single line transcript scroll up / down.
-- `U` / `D`: Half-page transcript scroll up / down.
+- `u` / `d`: Half-page transcript scroll up / down (`u` for up, `d` for down).
 - `g` / `G`: Scroll to top / tail of the conversation.
 - `x`: Toggle tool call result / diff expansion.
 - `i`: Interrupt the active child process.
-- `D`: Stop the active child process.
-- `/`: Open roster search filter.
-- `Enter` or `s` or typing text: Switch focus to **Editor Mode**.
+- `D`: Stop the active child process with confirmation.
+- `/`: Open roster search filter (`n`/`N` for matches).
+- `Enter` or `s`: Switch focus to **Editor Mode**.
 - `q` or `Esc`: Close `/hub` overlay.
 
 ### 2. Editor Mode (Native Prompting & Steering)
-- Keystrokes are directed into the `@earendil-works/pi-tui/Editor` component.
-- Supports native multiline input, horizontal and vertical cursor navigation, word movement, backspace/delete, undo.
-- `Enter`: Submit prompt:
-  - If agent is live -> dispatches `steer` via RPC or fallback inbox.
-  - If agent is completed/stalled -> dispatches `resume` via RPC or fallback inbox.
-  - Clears editor input and displays conversation-bound delivery notice.
-- `Esc` or `Ctrl+C`: Unfocus back to **Roster Mode** (preserving draft text).
-- `↑` on the top line of an empty editor: Unfocus back to **Roster Mode**.
+- **Pre-Filtering:** Input flows through `handleEditingInput`'s carry buffer and discard budget to reassemble escape sequences before forwarding.
+- **Focus Management:** Hub sets `editor.focused = true` on entry and `false` on exit.
+- **Editing:** Native cursor navigation, multiline wrapping, backspace, delete, undo. Autocomplete is disabled; `getSelectListTheme()` satisfies theme options.
+- **Submission Interception:**
+  - `Enter` is handled by the hub directly (no `onSubmit` wiring).
+  - Empty or whitespace text on `Enter` exits Editor Mode.
+  - Length capped at `COMPOSER_MAX_CHARS` (8,000 chars); overflows are refused with draft preserved.
+  - Hub calls `trySend(targetRow, editor.getText())`.
+  - On acceptance (`true`), calls `editor.addToHistory(text)` and `editor.setText("")`.
+  - On refusal (`false`), draft is preserved intact.
+- **Focus Exit:**
+  - `Esc` or `Ctrl+C`: Unfocus back to **Roster Mode** (preserving unsubmitted draft).
+  - Native prompt history browsing with `↑`/`↓`.
 
-## Component Breakdown
+## Vertical Layout & Budgeting Arithmetic
 
-### 1. Embedded Prompt Editor
-- Embedded directly at the bottom of the right-hand column.
-- Rendered with `editor.render(chatWidth - 2)`.
-- Height dynamically budgeted (typically 3 to 5 lines).
-- Prompt header border displays live operational target and steerability state:
-  - `Steer → <agent>` (accent color) when active and steerable.
-  - `Resume → <agent>` (accent color) when completed or resumable.
-  - `[▹ <operational-agent>]` when cursor is on a workflow shell.
-  - `Parked: Answer in conversation` when child is waiting on supervisor reply.
-  - `View-only (launched by other session)` when control is unavailable.
-
-### 2. Chat Transcript Body
-- Driven by `SessionTail` in `src/session-view.ts`.
-- Bounded windowing walks backwards from newest records up to available vertical height.
-- Formatted with Pi's standard component renderers:
-  - `AssistantMessageComponent`
-  - `ToolExecutionComponent`
-  - `UserMessageComponent`
-  - `BashExecutionComponent`
-
-### 3. Live Output Rail
-- Tailed from `output-<step>.log` during active tool executions.
-- Embedded between the transcript body and the prompt editor.
-- Displays the latest sanitized lines of stdout/stderr before the tool completes.
+1. **Total Height:** `height`
+2. **Fixed Rows (3 rows):** Header (1), Action/Notice (1), Keybinding Footer (1).
+3. **Pane Body Height:** `bodyHeight = height - 3`.
+4. **Left Pane:** Emits exactly `bodyHeight` lines.
+5. **Right Pane:**
+   - Header & Reason: `headerLines = 1 + (reason ? 1 : 0)`
+   - Scoped TUI Wrapper: Provides budgeted `terminal.rows` and `terminal.columns` to `Editor`.
+   - Editor Block: 3 rows (single-line draft: 1 content + 2 borders) up to 7 rows (multiline: 5 content + 2 borders).
+   - Live Output Rail: `liveRailLines.length` (when following live tool execution).
+   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`
+   - Chat Viewport: `viewHeight = Math.max(1, bodyHeight - headerLines - editorBlockHeight - liveRailLines.length - scrollIndicator)`.
+   - Right pane padded to `bodyHeight` lines.
+6. **Composed Rows:** Joined with `│`, strictly matching `height` rows.
 
 ## Safety & Invariants
 

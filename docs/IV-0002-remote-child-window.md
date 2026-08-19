@@ -1,6 +1,7 @@
 # IV-0002 — Native Remote Child Window in Agent Hub
 
 **Status:** experimental / in review  
+**Review status:** design: Pass 1 accepted with nits (`opencode-go/deepseek-v4-flash:max`, run `b386c917`); Pass 2 & 3 pending  
 **Root:** this document  
 **Scope:** side-by-side native Pi conversation and embedded prompt editor within `pi-agent-hub`
 
@@ -20,7 +21,7 @@ Inside the `/hub` overlay, the user observes a unified two-pane workspace:
 - **Right Pane (Native Pi Conversation & Embedded Prompt Input):**
   - Conversation body rendered through Pi's native components (`AssistantMessageComponent`, `ToolExecutionComponent`, `UserMessageComponent`, `BashExecutionComponent`), preserving Markdown styling, code blocks, diffs, and thinking blocks.
   - Windowed viewport with fast incremental updates from `SessionTail`.
-  - In-flight live output tailing when a tool execution is actively running.
+  - In-flight live output tailing when following an active run.
   - **Embedded Native Prompt Editor:** A native-styled input box (`@earendil-works/pi-tui/Editor`) directly below the conversation, complete with border styling, cursor marker, multiline support, target indicator (`Steer → <agent>`, `Resume → <agent>`, `[▹ child]`, `Parked`), and honest delivery feedback.
   - Seamless dual-mode focus: browse agents on the left, type prompts on the right.
 
@@ -56,64 +57,66 @@ The hub is strictly a remote viewer and controller. It reads session, status, an
 │                              │ Can you check if the error boundary handles ENOENT?█ │
 │                              │ ──────────────────────────────────────────────────── │
 ├──────────────────────────────┴──────────────────────────────────────────────────────┤
-│ j/k select · Enter edit · U/D scroll · i interrupt · D stop · / search · q close    │
+│ s steers the running child · i interrupt · D stop · o cwd · y copy path             │
+├─────────────────────────────────────────────────────────────────────────────────────┤
+│ j/k select · Enter edit · u/d scroll · i interrupt · D stop · / search · q close    │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Dual-Mode Focus & Navigation Model
+## Dual-Mode Focus & Keybinding System
 
-To ensure fluid interaction without modal confusion, the overlay operates in two distinct focus states:
+To ensure fluid interaction without modal collision, the overlay operates in two distinct focus states:
 
 ### 1. Roster Mode (Navigation & Fleet Management)
 - **Selection:** `j`/`k` or `↑`/`↓` move the selected agent row in the left pane.
-- **View Modes:** `t` toggles flat roster vs hierarchy tree; `f` cycles scope (`session` → `project` → `machine`); `z` cycles panel size.
+- **View Modes:** `t` toggles flat roster vs hierarchy tree; `f` cycles scope (`session` → `project` → `machine`); `z` cycles panel size presets (50, 60, 80, 100).
 - **Transcript Scrolling:**
   - `J` / `K`: Line-by-line scrolling of the conversation transcript.
-  - `U` / `D`: Half-page / page scrolling of the conversation transcript (`U` for scroll up, `D` for scroll down).
+  - `u` / `d`: Half-page scrolling of the conversation transcript (`u` for scroll up, `d` for scroll down).
   - `g` / `G`: Jump to top / tail of the conversation.
 - **Tool Expansion:** `x` toggles expansion of tool results and diffs.
-- **Lifecycle Actions:** `i` interrupts the active run; `D` stops the run.
-- **Search:** `/` opens the roster filter input.
-- **Focus Transition:** `Enter`, `s`, or typing printable characters switches focus to **Editor Mode**.
+- **Lifecycle Actions:** `i` interrupts the active run; `D` stops the run with confirmation.
+- **Search:** `/` opens the roster filter input (`n`/`N` for match navigation).
+- **Focus Transition:** `Enter` or `s` switches focus to **Editor Mode**.
 - **Dismiss:** `q` or `Esc` closes the hub.
 
 ### 2. Editor Mode (Prompting & Steering)
-- **Keystroke Handling:** Keystrokes are directed to the native `Editor` instance.
-- **Editing Capabilities:** Full cursor movement (arrows, home/end, word-jumping), multiline wrapping, backspace, forward delete, and undo.
-- **Submission (`Enter`):**
-  - Evaluates target: operational child if on a workflow shell, or the selected row directly.
-  - Validates steerability: sends `steer` if live, `resume` if completed/stalled.
-  - Dispatches action through `SubagentsRpc` or `writeControlRequest` fallback.
-  - Clears the editor text on successful dispatch and displays a conversation-bound feedback notice.
+- **Sequence Reassembly & Pre-Filtering:** Keystrokes pass through the hub's existing `handleEditingInput` carry buffer (`EDIT_CARRY_MAX`) and discard budget (`EDIT_DISCARD_MAX`) to ensure split escape sequences (e.g. `\x1b` then `[A`) are reassembled into complete tokens before reaching the Editor.
+- **Focus Flag Management:** The hub sets `editor.focused = true` on mode entry (enabling hardware `CURSOR_MARKER` emission) and `editor.focused = false` on mode exit.
+- **Editing Capabilities:** Full native cursor navigation (arrows, home/end, word-jumping), multiline wrapping, backspace, forward delete, and undo. Autocomplete is disabled without a provider; `getSelectListTheme()` satisfies theme requirements.
+- **Prompt Submission & Interception Model:**
+  - `Enter` is intercepted directly by the hub; `Editor.onSubmit` is intentionally not wired because the native component clears and trims buffers unconditionally before callbacks.
+  - If text is empty or whitespace-only, `Enter` exits Editor Mode and returns to Roster Mode.
+  - If text length exceeds `COMPOSER_MAX_CHARS` (8,000 characters), submission is refused with a notice and the draft is preserved.
+  - The hub evaluates the synchronous `trySend(targetRow, editor.getText())` gate.
+  - Only upon acceptance (`trySend` returns `true`), the hub calls `editor.addToHistory(text)`, clears the buffer via `editor.setText("")`, and displays the conversation-bound delivery notice.
+  - If `trySend` returns `false` (action busy, view-only, or multi-lane workflow shell), the draft buffer and cursor remain completely intact and a descriptive refusal notice is displayed.
 - **Focus Exit:**
-  - `Esc` or `Ctrl+C`: Returns focus to **Roster Mode** while preserving any unsubmitted draft text.
-  - `↑` on the first visual line of an empty editor: Returns focus to **Roster Mode**.
+  - `Esc` or `Ctrl+C`: Intercepted pre-forwarding to return focus to **Roster Mode** while preserving any unsubmitted draft text.
+  - Prompt history is navigated natively inside the editor with `↑`/`↓` after text is added via `addToHistory`.
 
-## Component Specifications
+## Exact Vertical Budget & Layout Arithmetic
 
-### 1. Embedded Prompt Editor
-- Built using `@earendil-works/pi-tui/Editor`.
-- Rendered with exact width budgeting: `editor.render(chatWidth - 2)`.
-- Enforces max height (e.g. 3–5 lines) so the conversation viewport retains the majority of the vertical budget.
-- Header border annotates the target:
-  - `Steer → <agent>` (accent color) when active and steerable.
-  - `Resume → <agent>` (accent color) when completed or resumable.
-  - `[▹ <operational-agent>]` when cursor is on a workflow shell.
-  - `Parked: Answer in conversation` when child is waiting on supervisor reply.
-  - `View-only (launched by other session)` when control is unavailable.
+To maintain strict invariant 2 (exact frame heights with zero line wrapping or overflow):
 
-### 2. Conversation Body & Session View
-- Continues using `SessionTail` in `src/session-view.ts` for incremental, bounded JSONL tailing.
-- Renders entries with Pi's standard components:
-  - `AssistantMessageComponent` (prose, thinking blocks, usage).
-  - `ToolExecutionComponent` (tool calls, diffs, collapsible results).
-  - `UserMessageComponent` (prompts and steering messages).
-  - `BashExecutionComponent` (command executions and outputs).
-- Bounded viewport with `buildChatWindow` walks newest entries first to prevent unbounded memory usage on 10MB+ session files.
-
-### 3. Live Output Rail
-- For active runs with an in-flight tool call, displays the latest sanitized lines from `output-<step>.log` directly above the prompt editor.
-- Gives instant visual feedback before the model turn finishes and writes to the session file.
+1. **Total Frame Height:** `height`
+2. **Fixed Frame Chrome (3 rows):**
+   - Header row: 1 row
+   - Action / Notice footer row: 1 row (renders conversation-bound delivery notices, action explain lines, or search input)
+   - Keybinding hints footer row: 1 row
+3. **Pane Body Height:** `bodyHeight = height - 3`
+4. **Left Pane (Roster / Tree):** Emits exactly `bodyHeight` lines.
+5. **Right Pane (Conversation & Editor):**
+   - Header & reason lines: `headerLines = 1 + (reason.length > 0 ? 1 : 0)`
+   - Scoped TUI Wrapper: The hub supplies a scoped TUI wrapper to the Editor (implementing `terminal.rows` and `terminal.columns` without TS parameter properties).
+   - Editor Block Height:
+     - Single-line draft: 3 rows (1 content line + 2 borders).
+     - Multiline draft: up to 7 rows (5 content lines + 2 borders).
+   - Live Output Rail Height: `liveRailLines.length` (when active tool is in-flight).
+   - Scroll Indicator: `chatScroll > 0 ? 1 : 0`
+   - Chat Viewport Height: `viewHeight = Math.max(1, bodyHeight - headerLines - editorBlockHeight - liveRailLines.length - scrollIndicator)`
+   - Right pane lines are padded to exactly `bodyHeight` lines.
+6. **Row Composition:** Every line is composed as `truncateToWidth(leftLine, listWidth) + " │ " + truncateToWidth(rightLine, chatWidth)` ensuring strictly `height` rows emitted.
 
 ## Invariants & Safety Rules
 
@@ -126,8 +129,8 @@ To ensure fluid interaction without modal confusion, the overlay operates in two
 
 | File | Planned Additions |
 |---|---|
-| `src/hub.ts` | Embedded `Editor` instance, dual-mode focus state machine, updated keybindings (`U`/`D` scroll, `Enter` focus), split layout integration |
-| `src/session-view.ts` | Viewport calculation adjustments accounting for embedded editor height, tool expansion states |
+| `src/hub.ts` | Embedded `Editor` instance with scoped TUI wrapper, dual-mode focus state machine, pre-filtered sequence reassembly, vertical layout arithmetic, updated keybinding hints |
+| `src/session-view.ts` | Chat window rendering matching dynamic `viewHeight` budgets |
 | `src/rpc.ts` | Continued support for versioned steer/resume/interrupt/stop |
 | `src/control-files.ts` | Continued fallback inbox support |
 | `docs/remote-child-window.md` | Detailed architectural and component sketch |
@@ -135,6 +138,6 @@ To ensure fluid interaction without modal confusion, the overlay operates in two
 ## Evidence and Verification Plan
 
 1. **Standalone Module Runner:** Verify that `AgentHubComponent` with embedded `Editor` initializes, renders, handles dual focus transitions, and compiles cleanly with `npm run typecheck`.
-2. **Interactive TUI Smoke Test:** Verify split rendering, roster navigation (`j`/`k`, `t`, `f`), transcript scrolling (`J`/`K`, `U`/`D`), editor focus/unfocus (`Enter`, `Esc`), and prompt submission.
+2. **Interactive TUI Smoke Test:** Verify split rendering, roster navigation (`j`/`k`, `t`, `f`), transcript scrolling (`J`/`K`, `u`/`d`), editor focus/unfocus (`Enter`, `Esc`), and prompt submission.
 3. **Multi-Agent Fixture Suite:** Run test suite (`scripts/test-hierarchy.ts` + extended editor tests) verifying workflow shell child routing, token accounting, and notice binding.
 4. **Adversarial Review Gauntlet:** 3-pass escalating adversarial review (`deepseek-v4-flash:max` → `gemini-3.7-flash:high` → `gpt-5.6-sol:high`) with live supervisor dialogue.
