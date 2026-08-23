@@ -29,12 +29,22 @@ liveness badge alongside. The roster opens scoped to **this session** — the ag
 launched; `f` widens to the project (runs whose recorded cwd is the directory
 pi runs in), then the whole machine. The strip names the scope in force.
 
+The chat initially attaches only the newest 4 MiB / 400-record page. Upward
+scrolling loads one older page when it reaches the retained boundary; one `g`
+continues at one 1 MiB page per render until the true session start is shown.
+That view stays top-anchored for ordinary up/down scrolling; `G` returns to the
+live tail. User-loaded records stay within a 64 MiB serialized-record / 8192-record
+resident budget; if newer history is evicted, it remains reachable by returning
+to the bounded live tail and paging upward again.
+
 ## Requirements
 
-- [pi](https://github.com/earendil-works/pi) ≥ 0.83 (developed against 0.84.x)
+- [pi](https://github.com/earendil-works/pi) ≥ 0.83 (developed against 0.84.x;
+  this branch is locally verified with 0.84.2)
 - [pi-subagents](https://github.com/nicobailon/pi-subagents) installed in the
   same pi — the hub speaks its versioned `v1` RPC and reads its run artifacts.
-  Developed and verified against **0.46.x**; the protocol is capability-gated,
+  Developed and verified against **0.46.x**; this branch is also locally
+  verified against **0.54.0** with Pi 0.84.2. The protocol is capability-gated,
   and without the extension the hub still browses whatever artifacts exist,
   view-only.
 
@@ -55,10 +65,10 @@ counting, and per conversation (a child's own spend, not its grandchildren's).
 
 | key | action |
 |---|---|
-| `↑`/`↓` or `J`/`K` | select a run |
-| `j`/`k`, `PgUp`/`PgDn` | scroll the conversation |
+| `↑`/`↓` or `j`/`k` | select a run |
+| `J`/`K`, `PgUp`/`PgDn` | scroll the conversation |
 | `u`/`d` | half-page up / down |
-| `g` / `G` | jump to the oldest retained record / back to the live tail |
+| `g` / `G` | page back to the true session start / return to the live tail |
 | `s` / `enter` | message the run — steers it live, or resumes a finished one |
 | `i` | interrupt (graceful, resumable) |
 | `D D` | stop the run (asks once) |

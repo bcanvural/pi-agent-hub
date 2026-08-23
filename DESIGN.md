@@ -7,6 +7,25 @@ conversation that is always one keypress. The model is omp's agent hub; the
 mechanism is entirely different, because pi has no session-focus machinery to
 borrow — this is built on files.
 
+## Current compatibility validation
+
+Fork branch `feat/backward-session-paging` is based on upstream
+`42adae17064dc3d5a5df01218b0166949e0d8d63`. Local compatibility/E2E validation
+on macOS/tmux passed with Pi 0.84.2 and pi-subagents 0.54.0. The fork and
+pi-subagents loaded together in isolated RPC and real tmux TUI runs; `/hub`
+command registration had no conflict or stderr.
+
+- A synthetic 6.27 MiB / 720-record session passed `/hub`, machine scope, the
+  latest tail, one `g` to the true start, native edit-diff/tool rendering,
+  search, `G`, composer cancel, stop confirm/cancel, tree/resize, safe
+  interrupt, and close.
+- A real `pi-subagents@0.54.0` `sol-xhigh` child showed its running row and live
+  tool output, queued a Hub steer, rendered final conversation markers, finished
+  with complete status (2 turns / 1 tool) and no error or orphan, and reopened
+  its completed history from a new Pi process.
+
+This is local macOS/tmux evidence, not cross-platform CI.
+
 ## Why it can exist at all
 
 Two facts, both verified **live** on this machine against the installed
@@ -273,9 +292,26 @@ actual want: observe, type, return.
 - **Chat pane**: tail the child's **session file** incrementally, parse JSONL
   records into pi message objects, render through **pi's own components**
   (`AssistantMessageComponent`, `ToolExecutionComponent`, `UserMessageComponent`).
-  Collapsed/expanded via `setExpanded`; never `markExecutionStarted()` (the
-  component would time its own replay and print `Took 0.0s` over the recorded
-  duration — verified against pi 0.84.1); durations rendered from the records.
+  Initial attachment is the newest 4 MiB / 400 message records; upward history
+  reads at most one 1 MiB / 1024-record page per frame. `g` keeps a persistent
+  top record cursor and renders at most the viewport scan budget while those
+  pages reach byte zero; the same bounded cursor crosses zero-line chunks on
+  ordinary motion, and `G` reattaches the bounded live tail. Resident history
+  is capped at 64 MiB serialized / 8192 records, evicting already-passed newer
+  records that remain reachable from a fresh tail traversal. An appended suffix
+  rejected by an already-full resident window is transient, so it changes
+  neither the destructive record epoch nor a top cursor. Partial JSONL state is capped
+  at 1 MiB and over-ceiling lines are skipped through their newline. Forward
+  and backward seam anchors catch sampled rewrites; a high-resolution ctime
+  token catches equal-size changes elsewhere. Forward reads stage offset,
+  anchor and parser changes until a post-read token check; concurrent pure
+  growth commits only bytes already read and leaves later growth for the next
+  poll. A missing path invalidates its attachment before any same-inode
+  recreation can be consumed. Destructive record epochs release search/cache
+  references rather than stitching generations, and tool-result search owners
+  are indexed in one forward resident-record pass. Collapsed/expanded uses `setExpanded`;
+  never `markExecutionStarted()` (the component would time its own replay and
+  print `Took 0.0s` over the recorded duration — verified against pi 0.84.1).
 - **Composer**: a single input row. Enter writes a steer request; the row shows
   its lifecycle from the ack file (`queued n/20` → `delivered` → failed), plus
   `i` interrupt / `D` stop through the same inbox.

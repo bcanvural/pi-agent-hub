@@ -12,5 +12,5 @@
 		"noUncheckedIndexedAccess": true,
 		"types": ["node"]
 	},
-	"include": ["src"]
+	"include": ["src", "scripts/test-session-view.ts"]
 }

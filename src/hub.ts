@@ -21,7 +21,7 @@ import { asyncRunsRoot, compareRunRows, isStale, lastBeat, MAX_ROWS, rowKey, sca
 import { askTimeoutMs, readSupervisorWait, supervisorChannels, waitExpired, type SupervisorChannel, type SupervisorWait } from "./supervisor-channel.ts";
 import { SubagentsRpc, type FleetSnapshot, type RpcEvents } from "./rpc.ts";
 import { DEFAULT_SIZE } from "./settings.ts";
-import { bottomOffsetOfRecord, buildChatWindow, recordPlainText, SessionTail } from "./session-view.ts";
+import { bottomOffsetOfRecord, buildChatWindow, buildOldestChatWindow, recordPlainText, SessionTail } from "./session-view.ts";
 
 /** Whether an in-flight tool call means the child is BLOCKED on a reply.
  *
@@ -67,6 +67,7 @@ type Mode = "nav" | "compose" | "search" | "confirmStop";
 
 interface ChatMemo {
 	recordCount: number;
+	recordsEpoch: number;
 	truncatedHead: boolean;
 	width: number;
 	height: number;
@@ -249,14 +250,30 @@ export class AgentHubComponent {
 	private rows: RunRow[] = [];
 	private scope: Scope = "session";
 	private readonly projectRoot: string;
+	private readonly runsRoot: string;
 	private readonly scanCache: ScanCache = new Map();
 	private selectedKey: string | undefined;
 	private listWindowTop = 0;
 	/** Chat scroll as lines up from the bottom; 0 with follow = live tail. */
 	private chatScroll = 0;
+	/** Set by an upward user motion; render consumes one bounded page when that
+	 * motion reaches the currently retained oldest record. */
+	private historyLoadRequested = false;
+	/** `g` keeps this set across renders so one invocation walks pages all the
+	 * way to the true start; each render still reads at most one page. */
+	private pageToStartRequested = false;
+	/** Line offset from the true start after `g` finishes paging. Undefined uses
+	 * the ordinary bottom-relative viewport. */
+	private oldestScroll: number | undefined;
+	private oldestRecord = 0;
+	private oldestNextRecord: number | undefined;
+	private oldestMaxScroll = 0;
+	private readonly oldestBack: Array<{ record: number; scroll: number }> = [];
 	private follow = true;
 	private expandedTools = false;
 	private tail: SessionTail | undefined;
+	private tailAttachmentEpoch = 0;
+	private tailRecordsEpoch = 0;
 	private chatMemo: ChatMemo | undefined;
 	private rpcInfo: FleetSnapshot = { available: false, entries: [] };
 	private readonly rpc: SubagentsRpc;
@@ -275,6 +292,7 @@ export class AgentHubComponent {
 	 * front, and an index would silently drift onto a different record. */
 	private searchMatches: object[] = [];
 	private searchCursor = -1;
+	private searchRecordsVisitedValue = 0;
 	/** Latest notice per run (plus one global slot). A single shared slot meant
 	 * a background run's ack either overwrote the visible notice (before the
 	 * runKey gate) or blanked the row by evicting it (after). */
@@ -321,12 +339,14 @@ export class AgentHubComponent {
 		projectRoot?: string,
 		sizePct?: number,
 		onSizeChange?: (size: number) => void,
+		runsRoot?: string,
 	) {
 		this.tui = tui;
 		this.theme = theme;
 		this.done = done;
 		this.sizePct = sizePct ?? DEFAULT_SIZE;
 		this.onSizeChange = onSizeChange;
+		this.runsRoot = runsRoot ?? asyncRunsRoot();
 		// pi's session cwd, not the launch dir: `pi --resume` adopts the
 		// session's directory while process.cwd() stays where pi was started,
 		// and runs record the session cwd — comparing against the wrong one
@@ -675,7 +695,7 @@ export class AgentHubComponent {
 	private refreshRuns(): void {
 		if (this.disposed) return;
 		const now = Date.now();
-		const scan = scanRuns(asyncRunsRoot(), this.scanCache, now);
+		const scan = scanRuns(this.runsRoot, this.scanCache, now);
 		const scopedKept = scan.kept.filter(row => this.inScope(row));
 		const scopedLinked = scan.linked.filter(row => this.inScope(row));
 
@@ -854,9 +874,45 @@ export class AgentHubComponent {
 		if (changed) this.tui.requestRender();
 	}
 
+	private reconcileTailEpoch(): boolean {
+		if (!this.tail) return false;
+		const attachmentChanged = this.tail.attachmentEpoch !== this.tailAttachmentEpoch;
+		const recordsChanged = this.tail.recordsEpoch !== this.tailRecordsEpoch;
+		if (!attachmentChanged && !recordsChanged) return false;
+		this.tailAttachmentEpoch = this.tail.attachmentEpoch;
+		this.tailRecordsEpoch = this.tail.recordsEpoch;
+		// Search owns strong record references. A reset or end-eviction can make
+		// thousands stale at once; release them in one O(1) destructive step.
+		this.searchMatches = [];
+		this.searchCursor = -1;
+		this.searchRecordsVisitedValue = 0;
+		this.chatMemo = undefined;
+		if (recordsChanged && (this.pageToStartRequested || this.oldestScroll !== undefined)) {
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+			if (this.oldestScroll !== undefined) this.oldestScroll = 0;
+		}
+		if (attachmentChanged) {
+			this.historyLoadRequested = false;
+			this.pageToStartRequested = false;
+			this.oldestScroll = undefined;
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+			this.chatScroll = 0;
+			this.follow = true;
+		}
+		return true;
+	}
+
 	private pollTail(): void {
 		if (this.disposed) return;
-		if (this.tail?.poll()) {
+		const changed = this.tail?.poll() ?? false;
+		const epochChanged = this.reconcileTailEpoch();
+		if (changed || epochChanged) {
 			this.chatMemo = undefined;
 			this.tui.requestRender();
 		}
@@ -994,23 +1050,49 @@ export class AgentHubComponent {
 	private select(key: string | undefined): void {
 		this.selectedKey = key;
 		this.chatScroll = 0;
+		this.historyLoadRequested = false;
+		this.pageToStartRequested = false;
+		this.oldestScroll = undefined;
+		this.oldestRecord = 0;
+		this.oldestNextRecord = undefined;
+		this.oldestMaxScroll = 0;
+		this.oldestBack.length = 0;
 		this.follow = true;
 		this.chatMemo = undefined;
 		this.searchMatches = [];
 		this.searchCursor = -1;
+		this.searchRecordsVisitedValue = 0;
 		this.liveOutput = undefined;
 		const row = this.selectedRow();
 		const meta = key ? this.treeMeta.get(key) : undefined;
 		const effectiveRow = row?.sessionFile ? row : (meta?.operationalRow?.sessionFile ? meta.operationalRow : undefined);
 		if (effectiveRow?.sessionFile) this.attachTail(effectiveRow);
-		else this.tail = undefined;
+		else {
+			this.tail = undefined;
+			this.tailAttachmentEpoch = 0;
+			this.tailRecordsEpoch = 0;
+		}
 		this.tui.requestRender();
 	}
 
 	private attachTail(row: RunRow): void {
 		this.tail = new SessionTail(row.sessionFile!);
 		this.tail.poll();
+		this.tailAttachmentEpoch = this.tail.attachmentEpoch;
+		this.tailRecordsEpoch = this.tail.recordsEpoch;
+		this.searchMatches = [];
+		this.searchCursor = -1;
+		this.searchRecordsVisitedValue = 0;
 		this.chatMemo = undefined;
+	}
+
+	/** Minimal public harness signals for retained refs and linear search work. */
+	get searchMatchCount(): number {
+		return this.searchMatches.length;
+	}
+
+	get searchRecordsVisited(): number {
+		return this.searchRecordsVisitedValue;
 	}
 
 	private setNotice(text: string, tone: Notice["tone"], runKey?: string): void {
@@ -1346,22 +1428,35 @@ export class AgentHubComponent {
 		this.searchQuery = query;
 		this.searchMatches = [];
 		this.searchCursor = -1;
+		this.searchRecordsVisitedValue = 0;
 		if (!this.tail || !query) return;
 		const needle = query.toLowerCase();
 		const records = this.tail.records as object[];
-		for (let index = 0; index < records.length; index++) {
-			const record = records[index]!;
+		const matches = new Set<object>();
+		const ownerByCallId = new Map<string, object>();
+		for (const record of records) {
+			this.searchRecordsVisitedValue++;
+			const message = (record as { message?: { role?: string; toolCallId?: string; content?: unknown } }).message;
+			if (message?.role === "assistant" && Array.isArray(message.content)) {
+				for (const block of message.content) {
+					if (typeof block !== "object" || block === null) continue;
+					const call = block as { type?: string; id?: string };
+					if (call.type === "toolCall" && typeof call.id === "string") ownerByCallId.set(call.id, record);
+				}
+			}
 			if (!recordPlainText(record).toLowerCase().includes(needle)) continue;
-			const message = (record as { message?: { role?: string; toolCallId?: string } }).message;
 			if (message?.role === "toolResult") {
-				// A result renders inside the assistant group that called it, so
-				// that group is the jump target.
-				const owner = this.ownerOfResult(records, index, message.toolCallId);
-				if (owner && !this.searchMatches.includes(owner)) this.searchMatches.push(owner);
-			} else if (!this.searchMatches.includes(record)) {
-				this.searchMatches.push(record);
+				// Forward indexing gives repeated ids their nearest preceding owner,
+				// in one resident-record pass rather than one reverse scan per result.
+				if (typeof message.toolCallId === "string") {
+					const owner = ownerByCallId.get(message.toolCallId);
+					if (owner) matches.add(owner);
+				}
+			} else {
+				matches.add(record);
 			}
 		}
+		this.searchMatches = [...matches];
 		if (this.searchMatches.length === 0) {
 			this.setNotice(`no match for "${query}"`, "info");
 			return;
@@ -1369,32 +1464,34 @@ export class AgentHubComponent {
 		this.jumpToMatch(this.searchMatches.length - 1);
 	}
 
-	private ownerOfResult(records: object[], resultIndex: number, toolCallId: string | undefined): object | undefined {
-		if (typeof toolCallId !== "string") return undefined;
-		for (let index = resultIndex; index >= 0; index--) {
-			const content = (records[index] as { message?: { role?: string; content?: unknown } }).message?.content;
-			if (!Array.isArray(content)) continue;
-			if (content.some(block => typeof block === "object" && block !== null && (block as { id?: string }).id === toolCallId)) return records[index];
-		}
-		return undefined;
-	}
-
 	private jumpToMatch(cursor: number): void {
 		if (!this.tail || this.searchMatches.length === 0) return;
+		// Defensive even though recordsEpoch normally clears the set first: one
+		// bounded resident-set pass replaces recursive one-at-a-time removal,
+		// which overflowed the host stack with thousands of stale matches.
+		const resident = new Set(this.tail.records as object[]);
+		if (this.searchMatches.some(record => !resident.has(record))) {
+			this.searchMatches = this.searchMatches.filter(record => resident.has(record));
+			if (this.searchMatches.length === 0) {
+				this.searchCursor = -1;
+				this.setNotice("match no longer retained", "info");
+				return;
+			}
+		}
 		this.searchCursor = ((cursor % this.searchMatches.length) + this.searchMatches.length) % this.searchMatches.length;
 		const record = this.searchMatches[this.searchCursor]!;
 		const recordIndex = (this.tail.records as object[]).indexOf(record);
-		if (recordIndex === -1) {
-			// Trimmed out from under the match set.
-			this.searchMatches.splice(this.searchCursor, 1);
-			if (this.searchMatches.length > 0) this.jumpToMatch(this.searchCursor);
-			else this.setNotice("match no longer retained", "info");
-			return;
-		}
-		// A cold jump renders every record between the tail and the target —
-		// measured 407ms worst-case on a 50MB session (316 retained records),
-		// once, warm 0ms after. Accepted: it is user-invoked, bounded by
-		// MAX_RECORDS, and the alternative is a scroll position that lies.
+		if (recordIndex === -1) return;
+		// A cold jump renders every retained record between the tail and the
+		// target. It is user-invoked, and its cost is bounded by the pages the
+		// operator has loaded.
+		this.historyLoadRequested = false;
+		this.pageToStartRequested = false;
+		this.oldestScroll = undefined;
+		this.oldestRecord = 0;
+		this.oldestNextRecord = undefined;
+		this.oldestMaxScroll = 0;
+		this.oldestBack.length = 0;
 		const offset = bottomOffsetOfRecord(this.tail, recordIndex, this.lastChatWidth || 80, this.chatOptions());
 		if (offset === undefined) return;
 		this.chatScroll = Math.max(0, offset - this.lastChatHeight);
@@ -1446,19 +1543,37 @@ export class AgentHubComponent {
 		if (data === "\x1b[5~") return this.scrollChat(this.lastPaneHeight);
 		if (data === "\x1b[6~") return this.scrollChat(-this.lastPaneHeight);
 		if (data === "g") {
-			// Jump to the oldest retained record. The walk renders everything
-			// between the tail and the top once (bounded by MAX_RECORDS, warm
-			// afterwards — same cost class as a deep search jump), and render's
-			// clamp then converts "as far as possible" into the exact offset.
-			this.chatScroll = Number.MAX_SAFE_INTEGER;
+			// One render reads one bounded older page. The request stays alive
+			// across renders, so one g invocation eventually reaches the true
+			// beginning without turning one key event into a whole-file read.
+			this.historyLoadRequested = true;
+			this.pageToStartRequested = true;
+			this.oldestScroll = undefined;
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+			// Oldest mode has its own top anchor; a bottom offset here would
+			// force a whole-session walk before every page.
+			this.chatScroll = 0;
 			this.follow = false;
 			this.chatMemo = undefined;
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "G" || data === "\x1b[F" || data === "\x1b[4~") {
+			this.historyLoadRequested = false;
+			this.pageToStartRequested = false;
+			this.oldestScroll = undefined;
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+			if (this.tail?.resetToLiveTail()) this.chatMemo = undefined;
+			this.reconcileTailEpoch();
 			this.follow = true;
 			this.chatScroll = 0;
+			this.chatMemo = undefined;
 			this.tui.requestRender();
 			return;
 		}
@@ -1668,6 +1783,72 @@ export class AgentHubComponent {
 	 * tail", so a reader scrolled back through a growing conversation was
 	 * yanked to the bottom every time the child spoke. */
 	private scrollChat(delta: number): void {
+		if (this.pageToStartRequested) {
+			// A manual motion pauses automatic `g` paging at the oldest page
+			// reached so far; its bounded record cursor can then move both ways.
+			this.historyLoadRequested = false;
+			this.pageToStartRequested = false;
+			this.oldestScroll = 0;
+			this.oldestRecord = 0;
+			this.oldestBack.length = 0;
+		}
+		if (this.oldestScroll !== undefined) {
+			if (delta < 0) {
+				if (this.oldestScroll >= this.oldestMaxScroll && this.oldestNextRecord !== undefined) {
+					this.oldestBack.push({ record: this.oldestRecord, scroll: this.oldestMaxScroll });
+					this.oldestRecord = this.oldestNextRecord;
+					this.oldestScroll = 0;
+					this.oldestNextRecord = undefined;
+					this.oldestMaxScroll = 0;
+				} else {
+					this.oldestScroll += -delta;
+				}
+			} else if (delta > 0) {
+				if (this.oldestScroll > 0) {
+					this.oldestScroll = Math.max(0, this.oldestScroll - delta);
+				} else {
+					const previous = this.oldestBack.pop();
+					if (previous) {
+						this.oldestRecord = previous.record;
+						this.oldestScroll = Math.max(0, previous.scroll - delta);
+						this.oldestNextRecord = undefined;
+						this.oldestMaxScroll = previous.scroll;
+					}
+				}
+			}
+			this.chatScroll = 0;
+			this.follow = false;
+			this.chatMemo = undefined;
+			this.tui.requestRender();
+			return;
+		}
+		if (delta < 0 && this.tail?.resetToLiveTail()) {
+			this.reconcileTailEpoch();
+			// A bounded history window evicted newer pages; downward navigation
+			// reattaches the source tail instead of presenting a false bottom.
+			this.historyLoadRequested = false;
+			this.pageToStartRequested = false;
+			this.oldestScroll = undefined;
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+			this.chatScroll = 0;
+			this.follow = true;
+			this.chatMemo = undefined;
+			this.tui.requestRender();
+			return;
+		}
+		if (delta > 0) this.historyLoadRequested = true;
+		if (delta < 0) {
+			this.historyLoadRequested = false;
+			this.pageToStartRequested = false;
+			this.oldestScroll = undefined;
+			this.oldestRecord = 0;
+			this.oldestNextRecord = undefined;
+			this.oldestMaxScroll = 0;
+			this.oldestBack.length = 0;
+		}
 		this.chatScroll = Math.max(0, this.chatScroll + delta);
 		this.follow = this.chatScroll === 0;
 		this.chatMemo = undefined;
@@ -2139,7 +2320,18 @@ export class AgentHubComponent {
 		// which a drag would otherwise pay once per column.
 		if (width !== this.lastChatWidth) {
 			this.lastChatWidth = width;
-			if (this.chatScroll !== 0) {
+			if (this.oldestScroll !== undefined) {
+				this.oldestScroll = undefined;
+				this.oldestRecord = 0;
+				this.oldestNextRecord = undefined;
+				this.oldestMaxScroll = 0;
+				this.oldestBack.length = 0;
+				this.tail?.resetToLiveTail();
+				this.reconcileTailEpoch();
+				this.chatScroll = 0;
+				this.follow = true;
+				this.chatMemo = undefined;
+			} else if (this.chatScroll !== 0 && !this.pageToStartRequested) {
 				this.chatScroll = 0;
 				this.follow = true;
 				this.chatMemo = undefined;
@@ -2211,43 +2403,119 @@ export class AgentHubComponent {
 			body.push(dim("(retention may have pruned it)"));
 		} else {
 			const liveStamp = liveLines.length > 0 ? (this.liveOutput?.stamp ?? "") : "";
-			const memoValid =
-				this.chatMemo !== undefined &&
-				this.chatMemo.width === width &&
-				this.chatMemo.height === viewHeight &&
-				this.chatMemo.expandedTools === this.expandedTools &&
-				this.chatMemo.scroll === this.chatScroll &&
-				this.chatMemo.liveStamp === liveStamp &&
-				this.chatMemo.recordCount === this.tail.records.length &&
-				this.chatMemo.truncatedHead === this.tail.truncatedHead;
-			if (!memoValid) {
-				const built = buildChatWindow(this.tail, width, { ...this.chatOptions(), viewHeight, scroll: this.chatScroll });
-				// Render owns the clamp: the walk stops at the oldest retained
-				// record, and only it knows where that is.
-				const maxScroll = built.atOldest ? Math.max(0, built.linesKnown - viewHeight) : this.chatScroll;
-				if (this.chatScroll > maxScroll) {
-					this.chatScroll = maxScroll;
-					this.follow = this.chatScroll === 0;
+			const topMode = this.pageToStartRequested || this.oldestScroll !== undefined;
+			let attachmentTransition = false;
+			if (topMode && this.pageToStartRequested && this.tail.truncatedHead) {
+				const beforeEpoch = this.tail.attachmentEpoch;
+				const beforeExists = this.tail.fileExists;
+				const loaded = this.tail.loadOlderPage();
+				attachmentTransition = this.tail.attachmentEpoch !== beforeEpoch || this.tail.fileExists !== beforeExists;
+				this.reconcileTailEpoch();
+				if (!loaded && !attachmentTransition) {
+					this.historyLoadRequested = false;
+					this.pageToStartRequested = false;
+					this.oldestScroll = 0;
+				}
+			}
+
+			let unavailable = !this.tail.fileExists;
+			if (!unavailable && topMode && !attachmentTransition) {
+				// g is a top-anchored state machine: read one page first, then render
+				// only the oldest loaded viewport. No bottom walk is paid before or
+				// after a paging read; once byte zero is reached, ordinary motions can
+				// move a bounded resident offset in either direction.
+				const requestedScroll = this.pageToStartRequested ? 0 : (this.oldestScroll ?? 0);
+				const recordStart = this.pageToStartRequested ? 0 : this.oldestRecord;
+				const built = buildOldestChatWindow(this.tail, width, { ...this.chatOptions(), viewHeight, scroll: requestedScroll }, recordStart);
+				this.oldestRecord = built.oldestRecordStart ?? 0;
+				this.oldestNextRecord = built.nextRecordStart;
+				this.oldestMaxScroll = built.oldestMaxScroll ?? 0;
+				if (this.pageToStartRequested && this.tail.truncatedHead) {
+					this.tui.requestRender();
+				} else {
+					// Keep an explicit top-relative anchor so an append cannot
+					// reinterpret its zero offset as the live tail. G exits it.
+					this.historyLoadRequested = false;
+					this.pageToStartRequested = false;
+					this.oldestScroll = built.oldestScroll ?? 0;
 				}
 				this.chatMemo = {
 					recordCount: this.tail.records.length,
+					recordsEpoch: this.tail.recordsEpoch,
 					truncatedHead: this.tail.truncatedHead,
 					width,
 					height: viewHeight,
 					expandedTools: this.expandedTools,
-					scroll: this.chatScroll,
+					scroll: built.oldestScroll ?? 0,
 					liveStamp,
 					lines: built.lines,
 					linesKnown: built.linesKnown,
 					atOldest: built.atOldest,
 				};
+			} else if (!unavailable) {
+				const memoValid =
+					!attachmentTransition &&
+					this.chatMemo !== undefined &&
+					this.chatMemo.width === width &&
+					this.chatMemo.height === viewHeight &&
+					this.chatMemo.expandedTools === this.expandedTools &&
+					this.chatMemo.scroll === this.chatScroll &&
+					this.chatMemo.liveStamp === liveStamp &&
+					this.chatMemo.recordCount === this.tail.records.length &&
+					this.chatMemo.recordsEpoch === this.tail.recordsEpoch &&
+					this.chatMemo.truncatedHead === this.tail.truncatedHead;
+				if (!memoValid) {
+					let built = buildChatWindow(this.tail, width, { ...this.chatOptions(), viewHeight, scroll: this.chatScroll });
+					if (!this.tail.truncatedHead) {
+						this.historyLoadRequested = false;
+					} else if (this.historyLoadRequested && this.chatScroll > 0 && built.atOldest) {
+						// Ordinary scrolling stays bottom-relative and loads one page at
+						// its boundary; g uses the bounded oldest path above.
+						this.historyLoadRequested = false;
+						const beforeEpoch = this.tail.attachmentEpoch;
+						const beforeExists = this.tail.fileExists;
+						const loaded = this.tail.loadOlderPage();
+						const changedAttachment = this.tail.attachmentEpoch !== beforeEpoch || this.tail.fileExists !== beforeExists;
+						this.reconcileTailEpoch();
+						unavailable = !this.tail.fileExists;
+						if (!unavailable && (loaded || changedAttachment)) {
+							built = buildChatWindow(this.tail, width, { ...this.chatOptions(), viewHeight, scroll: this.chatScroll });
+						}
+					}
+					if (!unavailable) {
+						const maxScroll = built.atOldest ? Math.max(0, built.linesKnown - viewHeight) : this.chatScroll;
+						if (this.chatScroll > maxScroll) {
+							this.chatScroll = maxScroll;
+							this.follow = this.chatScroll === 0;
+						}
+						this.chatMemo = {
+							recordCount: this.tail.records.length,
+							recordsEpoch: this.tail.recordsEpoch,
+							truncatedHead: this.tail.truncatedHead,
+							width,
+							height: viewHeight,
+							expandedTools: this.expandedTools,
+							scroll: this.chatScroll,
+							liveStamp,
+							lines: built.lines,
+							linesKnown: built.linesKnown,
+							atOldest: built.atOldest,
+						};
+					}
+				}
 			}
-			body.push(...this.chatMemo!.lines);
-			if (this.chatMemo!.lines.length === 0) {
-				// Offer the revive only where `s` actually revives: a parked or
-				// merely quiet child is alive, and telling the reader to revive
-				// one is the same lie the row above no longer tells.
-				body.push(dim(this.maybeLive(effectiveRow, now) ? "no conversation recorded yet" : "no conversation recorded — s revives this run"));
+			if (unavailable) {
+				this.chatMemo = undefined;
+				body.push(dim("its session file is no longer on disk"));
+				body.push(dim("(retention may have pruned it)"));
+			} else {
+				body.push(...this.chatMemo!.lines);
+				if (this.chatMemo!.lines.length === 0) {
+					// Offer the revive only where `s` actually revives: a parked or
+					// merely quiet child is alive, and telling the reader to revive
+					// one is the same lie the row above no longer tells.
+					body.push(dim(this.maybeLive(effectiveRow, now) ? "no conversation recorded yet" : "no conversation recorded — s revives this run"));
+				}
 			}
 		}
 
