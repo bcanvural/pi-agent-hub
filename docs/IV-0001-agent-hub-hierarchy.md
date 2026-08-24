@@ -18,7 +18,7 @@ this conversation?”** without making the everyday roster noisy or unstable.
 This initiative explains why the run-reconciliation and roster-projection changes
 exist. It consumes the workspace guidance in [DC-0001](DC-0001-agentic-workspace.md)
 and complements the extension-only remote window described in
-[remote-child-window.md](remote-child-window.md).
+[IV-0002](IV-0002-remote-child-window.md).
 
 ## User outcome
 
@@ -239,7 +239,7 @@ used as a substitute for conversation identity when records share a session file
 | `src/control-files.ts` | Read capabilities/acks and write only the documented fallback inbox with step index precision |
 | `src/usage.ts` | Maintain four-field token accounting matching Pi's `getUsageCostBreakdown` and rotating re-look |
 | `DESIGN.md` | Record the durable topology and ownership boundary |
-| `docs/remote-child-window.md` | Separate remote-window interaction design; link back here when identity details change |
+| `docs/IV-0002-remote-child-window.md` | Separate remote-window interaction design; link back here when identity details change |
 
 Primary consumer: the `/hub` overlay in the parent Pi session. Future consumers may
 include a remote child-session window, but that window must use the same conversation

@@ -111,7 +111,7 @@ Progressive disclosure keeps each working context cognitively coherent.
 
 | Kind | Path pattern | Example |
 |---|---|---|
-| Initiative | `docs/IV-NNNN-<slug>.md` | `docs/IV-0001-remote-child-window.md` |
+| Initiative | `docs/IV-NNNN-<slug>.md` | `docs/IV-0002-remote-child-window.md` |
 | Doctrine | `docs/DC-NNNN-<slug>.md` | `docs/DC-0001-agentic-workspace.md` |
 
 Number sequentially. Prefer stable slugs; rename only when the semantic center
