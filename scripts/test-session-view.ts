@@ -492,5 +492,58 @@ await scenario("a conversation that draws no rows cannot park the tail", async r
 	}
 });
 
+// 13 ── The seam algebra, as a property rather than an example. A page ends at
+// a line start and begins mid-line, so every record size near the page boundary
+// is a different way for the arithmetic to be off by one. Ids must ascend and
+// never repeat, and any gap must be one the pane admits to: a hole it counted
+// is honest, a hole it did not is history quietly missing a record.
+await scenario("page seams hold for record sizes on and around the boundary", root => {
+	const PAGE = 1024 * 1024;
+	let seed = 20260825;
+	const random = (): number => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+
+	const build = (file: string, sizes: number[]): void => {
+		const handle = fs.openSync(file, "w");
+		try {
+			fs.writeSync(handle, `${JSON.stringify({ type: "session-info", id: "seams" })}\n`);
+			sizes.forEach((size, index) => {
+				const bare = message(index);
+				fs.writeSync(handle, `${message(index, "z".repeat(Math.max(0, size - bare.length - 12)))}\n`);
+			});
+		} finally {
+			fs.closeSync(handle);
+		}
+	};
+
+	const cases: Array<[string, number[]]> = [
+		["a record one byte short of a page", [200, PAGE - 1, 200, 200]],
+		["a record exactly a page", [200, PAGE, 200, 200]],
+		["a record one byte over a page", [200, PAGE + 1, 200, 200]],
+		["every seam on a page boundary", [PAGE, PAGE, PAGE, 300]],
+		["mixed sizes across several pages", Array.from({ length: 40 }, () => Math.floor(200 + random() * 400_000))],
+		["tiny records around one giant", [...Array.from({ length: 300 }, () => 120), PAGE + 50_000, ...Array.from({ length: 300 }, () => 120)]],
+	];
+
+	for (const [name, sizes] of cases) {
+		const file = path.join(root, `${name.replace(/\W+/g, "-")}.jsonl`);
+		build(file, sizes);
+		const tail = new SessionTail(file);
+		tail.poll();
+		pageToStart(tail, 80);
+		const loaded = ids(tail);
+		let gaps = 0;
+		for (let index = 1; index < loaded.length; index++) {
+			const step = loaded[index]! - loaded[index - 1]!;
+			assert(step > 0, `${name}: ids must ascend (${loaded[index - 1]} -> ${loaded[index]})`);
+			if (step > 1) gaps += step - 1;
+		}
+		assert(gaps <= tail.skippedEntries, `${name}: ${gaps} records missing but only ${tail.skippedEntries} admitted`);
+		if (tail.skippedEntries === 0 && !tail.historyCapped) {
+			assertRange(loaded, 0, sizes.length - 1, `${name}: nothing skipped and nothing capped means the whole session`);
+		}
+		fs.rmSync(file, { force: true });
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
