@@ -95,8 +95,8 @@ export class SessionTail {
 	private skippingOversized = false;
 	/** How many lines the backward pages stepped over because no line began
 	 * inside a whole page. History with a hole in it must not read as history
-	 * without one, and the count is the only honest thing to say about a record
-	 * that was never parsed. */
+	 * without one, and a count is the only honest thing to say about a line that
+	 * was never parsed. */
 	private oversizedSkipped = 0;
 	private leftover: Buffer = Buffer.alloc(0);
 	private skipFirstLine = false;
@@ -135,10 +135,11 @@ export class SessionTail {
 		return this.truncatedHead && (this.historyPages >= MAX_HISTORY_PAGES || this.historyRecords >= MAX_HISTORY_RECORDS);
 	}
 
-	/** Records the backward pages could not parse. Non-zero means the loaded
-	 * history has a hole in it, and the pane says so where it says how much of
-	 * the conversation is above. */
-	get skippedRecords(): number {
+	/** Lines the backward pages stepped over without parsing. Non-zero means the
+	 * loaded history may have a hole in it — may, because an unparsed line could
+	 * equally have been bookkeeping the pane never shows. The pane says so where
+	 * it says how much of the conversation is above. */
+	get skippedEntries(): number {
 		return this.oversizedSkipped;
 	}
 
@@ -434,6 +435,10 @@ export class SessionTail {
 		this.historyPages = 0;
 		this.historyRecords = 0;
 		this.skippingOversized = false;
+		// The hole belonged to the pages, so it goes back with them. Left set,
+		// it would report a record missing from a tail window that has none
+		// until the next poll cleared it.
+		this.oversizedSkipped = 0;
 		this.started = false;
 		return true;
 	}
@@ -847,7 +852,10 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		// to pi belongs only to the second.
 		const parts: string[] = [];
 		if (tail.truncatedHead) parts.push("earlier conversation omitted");
-		if (tail.skippedRecords > 0) parts.push(`${tail.skippedRecords} record${tail.skippedRecords === 1 ? "" : "s"} too large to show`);
+		// "entry", not "record": the pager stepped over these without parsing them,
+	// so it does not know whether they were conversation or the bookkeeping the
+	// pane never shows. Claiming a lost message would be a guess.
+	if (tail.skippedEntries > 0) parts.push(`${tail.skippedEntries} entr${tail.skippedEntries === 1 ? "y" : "ies"} too large to show`);
 		if (parts.length > 0) {
 			parts.push(tail.truncatedHead && !tail.historyCapped ? "scroll up for more" : "y copies the path to read it in pi");
 			all.unshift(options.dim(`↑ ${parts.join(" · ")}`));

@@ -130,7 +130,7 @@ await scenario("a session past the 4 MiB window pages back to byte zero", root =
 	assert(pages >= 2, "a 6 MiB fixture must take more than one page");
 	assert(!tail.truncatedHead, "the head reaches byte zero");
 	assert(tail.historyLoaded);
-	assert.equal(tail.skippedRecords, 0);
+	assert.equal(tail.skippedEntries, 0);
 	assertRange(ids(tail), 0, 699, "every record, once, in order");
 
 	// The head stops being truncated, so the pager stops offering pages.
@@ -195,7 +195,7 @@ await scenario("a line longer than a page is stepped over, and counted", root =>
 	assert.equal(tail.records.length, 400);
 	pageToStart(tail);
 
-	assert.equal(tail.skippedRecords, 1, "the over-page line is stepped over, and counted");
+	assert.equal(tail.skippedEntries, 1, "the over-page line is stepped over, and counted");
 	assert(!ids(tail).includes(9999), "and never parsed");
 	assert(ids(tail).includes(0), "the record before it survives it");
 	assertRange(ids(tail).slice(1), 1, 420, "and so does every record after it");
@@ -206,8 +206,10 @@ await scenario("a line longer than a page is stepped over, and counted", root =>
 	// Tall enough that the walk reaches the oldest record: the top marker is
 	// drawn at the top, and only a window that gets there sees it.
 	const text = buildChatWindow(tail, 100, renderOptions(root, 10_000)).lines.join("\n");
-	assert(text.includes("1 record too large to show"), "and the hole they left is named");
-	assert(text.includes("y copies the path"), "with the one place the whole record can still be read");
+	// "entry", not "record": the pager never parsed this line, so it cannot
+	// claim the reader lost conversation rather than bookkeeping.
+	assert(text.includes("1 entry too large to show"), "and the hole they left is named");
+	assert(text.includes("y copies the path"), "with the one place the whole thing can still be read");
 	assert(!text.includes("earlier conversation omitted"), "but nothing is omitted above: that part is complete");
 });
 
@@ -432,6 +434,62 @@ await scenario("a paged-in result replaces the render that used a later one", ro
 	const after = buildChatWindow(tail, 100, options).lines.join("\n");
 	assert(after.includes("EARLIER-RESULT"), "the paged-in result is the one that pairs now");
 	assert(!after.includes("LATER-RESULT"), "and the cached lines drawn from the other one are gone");
+});
+
+// 12 ── The clamp is a way to reach the tail, so it has to release like every
+// other one. A conversation whose records draw no rows has nowhere to scroll,
+// so an upward keypress loads a page and then collapses back to offset zero
+// inside render — which is following, with pages held, with the forward cursor
+// parked: a live child whose words would never arrive.
+await scenario("a conversation that draws no rows cannot park the tail", async root => {
+	const file = path.join(root, "session.jsonl");
+	// A result draws nothing on its own; it is folded into the group that
+	// called it. A file another process writes may hold any number of them.
+	const lines = [JSON.stringify({ type: "session-info", id: "no-rows" })];
+	for (let index = 0; index < 500; index++) {
+		lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `orphan-${index}`, content: [{ type: "text", text: `r${index}` }] } }));
+	}
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "no-rows", "running");
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.render(120);
+		assert.equal((hub as unknown as { follow: boolean }).follow, true, "the fixture must actually reach the clamp");
+		assert.equal((hub as unknown as { tail?: { historyLoaded: boolean } }).tail?.historyLoaded, false, "and following must never hold pages");
+
+		fs.appendFileSync(file, `${message(1)}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+		assert(hub.render(120).join("\n").includes("MESSAGE-1"), "so the child's next word arrives");
+	} finally {
+		hub.dispose();
+	}
+
+	// The same trap without a pathological file: one enormous tool result and a
+	// handful of ordinary messages. The attach window lands inside the giant
+	// record, so the seam leaves history above while only a few short records
+	// are resident — few enough to fit the viewport, which is all the clamp
+	// needs. This is the shape a child that cats a large file actually writes.
+	const real = path.join(root, "giant-result.jsonl");
+	fs.writeFileSync(real, `${[
+		JSON.stringify({ type: "session-info", id: "giant-result" }),
+		JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "big", content: [{ type: "text", text: "B".repeat(4_500_000) }] } }),
+		...Array.from({ length: 6 }, (_, index) => message(index)),
+	].join("\n")}\n`);
+	const hub2 = hubFor(real, root, "giant-result", "running");
+	try {
+		hub2.render(120);
+		assert.equal((hub2 as unknown as { tail?: { truncatedHead: boolean } }).tail?.truncatedHead, true, "the attach seam must leave history above");
+		hub2.handleInput("K");
+		hub2.render(120);
+		assert.equal((hub2 as unknown as { tail?: { historyLoaded: boolean } }).tail?.historyLoaded, false, "following must not hold pages here either");
+		fs.appendFileSync(real, `${message(129)}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+		assert(hub2.render(120).join("\n").includes("MESSAGE-129"), "and the child keeps being heard");
+	} finally {
+		hub2.dispose();
+	}
 });
 
 fs.rmSync(SANDBOX, { recursive: true, force: true });

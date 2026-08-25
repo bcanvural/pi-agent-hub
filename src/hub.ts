@@ -1387,16 +1387,25 @@ export class AgentHubComponent {
 
 	private jumpToMatch(cursor: number): void {
 		if (!this.tail || this.searchMatches.length === 0) return;
+		// Dropping stale matches one at a time and recursing was fine when the
+		// only way to lose one was the front trim, which loses a handful. A
+		// release replaces every resident record at once, so the whole set can
+		// go stale together, and the recursion depth was whatever the resident
+		// ceiling happens to be — a tuning constant deciding how close the
+		// host's stack gets to its limit. One pass, no recursion, no coupling.
+		const resident = new Set(this.tail.records as object[]);
+		if (this.searchMatches.some(record => !resident.has(record))) {
+			this.searchMatches = this.searchMatches.filter(record => resident.has(record));
+			if (this.searchMatches.length === 0) {
+				this.searchCursor = -1;
+				this.setNotice("match no longer retained", "info");
+				return;
+			}
+		}
 		this.searchCursor = ((cursor % this.searchMatches.length) + this.searchMatches.length) % this.searchMatches.length;
 		const record = this.searchMatches[this.searchCursor]!;
 		const recordIndex = (this.tail.records as object[]).indexOf(record);
-		if (recordIndex === -1) {
-			// Trimmed out from under the match set.
-			this.searchMatches.splice(this.searchCursor, 1);
-			if (this.searchMatches.length > 0) this.jumpToMatch(this.searchCursor);
-			else this.setNotice("match no longer retained", "info");
-			return;
-		}
+		if (recordIndex === -1) return;
 		// A cold jump renders every record between the tail and the target —
 		// measured 407ms worst-case on a 50MB session (316 retained records),
 		// once, warm 0ms after. Accepted: it is user-invoked, bounded by
@@ -2273,6 +2282,17 @@ export class AgentHubComponent {
 				if (this.chatScroll > maxScroll) {
 					this.chatScroll = maxScroll;
 					this.follow = this.chatScroll === 0;
+					// The clamp is a way to reach the tail, so it is a way to
+					// have to give the pages back. It is the only one the
+					// reader did not ask for: a conversation whose records draw
+					// no rows at all — a run of results whose calls are not
+					// resident — has nowhere to scroll, so the offset the
+					// keypress asked for collapses to zero here and follow
+					// comes back on. Holding pages through that parks the
+					// forward cursor while the pane believes it is live, which
+					// is the frozen transcript this whole design exists to
+					// prevent. Free: the reattaching read is the next poll's.
+					if (this.follow) this.tail.releaseHistory();
 				}
 				this.chatMemo = {
 					recordCount: this.tail.records.length,
