@@ -1416,7 +1416,7 @@ export class AgentHubComponent {
 		// Landing on the tail is landing on the tail, however the reader got
 		// there: the pages go back, or following would be following a parked
 		// cursor.
-		if (this.chatScroll === 0 && this.tail.releaseHistory()) this.tail.poll();
+		if (this.chatScroll === 0) this.returnToTail();
 		this.follow = this.chatScroll === 0;
 		this.chatMemo = undefined;
 		this.setNotice(`match ${this.searchCursor + 1}/${this.searchMatches.length} · n older · N newer`, "info");
@@ -1482,7 +1482,7 @@ export class AgentHubComponent {
 			// Polled here rather than left to the timer: G means "show me the
 			// tail", and the forward cursor has been parked for as long as the
 			// pages were held.
-			if (this.tail?.releaseHistory()) this.tail.poll();
+			this.returnToTail();
 			this.follow = true;
 			this.chatScroll = 0;
 			this.chatMemo = undefined;
@@ -1695,6 +1695,11 @@ export class AgentHubComponent {
 	 * tail", so a reader scrolled back through a growing conversation was
 	 * yanked to the bottom every time the child spoke. */
 	private scrollChat(delta: number): void {
+		// Resync before deciding anything: a resize may have released the pages
+		// without reading, and paging further back from records that are a
+		// generation behind is refused by the tail and would cost the reader a
+		// keypress that did nothing.
+		if (this.tail?.needsReattach) this.tail.poll();
 		// Upward motion that has nowhere left to go takes one page, then moves
 		// into it. One page per keypress: held keys page smoothly, and no
 		// single press reads a session on the loop serving the user's own
@@ -1707,11 +1712,25 @@ export class AgentHubComponent {
 		// scroll-time transient: held past the moment the reader stops needing
 		// it, it becomes a cache, which needs eviction, which is how a live
 		// conversation silently stops.
-		if (next === 0 && this.tail?.releaseHistory()) this.tail.poll();
+		if (next === 0) this.returnToTail();
 		this.chatScroll = next;
 		this.follow = next === 0;
 		this.chatMemo = undefined;
 		this.tui.requestRender();
+	}
+
+	/** The reader is at the tail: give the pages back, and make the tail the
+	 * tail. Both halves are needed, and the second cannot be conditioned on the
+	 * first — render's resize and clamp paths release WITHOUT polling, on
+	 * purpose, so by the time a keypress gets here the pages may already be
+	 * gone while the records are still a generation behind. Asking "did release
+	 * do anything" then answers no and skips the read, and G — which means show
+	 * me the tail now — draws a frame from before the child's last words. */
+	private returnToTail(): void {
+		const tail = this.tail;
+		if (!tail) return;
+		tail.releaseHistory();
+		if (tail.needsReattach) tail.poll();
 	}
 
 	/** Whether the last frame showed everything resident and the reader is

@@ -545,5 +545,35 @@ await scenario("page seams hold for record sizes on and around the boundary", ro
 	}
 });
 
+// 14 ── Render releases the pages without reading, on purpose: a resize drag
+// would otherwise pay a reattach per column. That leaves the records a
+// generation behind with the pages already gone, so a keypress asking "did
+// release do anything" is asking the wrong question — and G, which means show
+// me the tail now, would draw a frame from before the child's last words.
+await scenario("a resize releases without reading, and G still means now", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 600);
+	const hub = hubFor(file, root, "resize-release", "running");
+	try {
+		hub.render(120);
+		for (let press = 0; press < 10; press++) {
+			hub.handleInput("g");
+			hub.render(120);
+		}
+		assert.equal((hub as unknown as { tail?: { historyLoaded: boolean } }).tail?.historyLoaded, true, "the reader is holding pages");
+
+		// A width change: releases, deliberately without polling.
+		hub.render(100);
+		assert.equal((hub as unknown as { tail?: { historyLoaded: boolean } }).tail?.historyLoaded, false, "which hands the pages back");
+
+		fs.appendFileSync(file, `${Array.from({ length: 6 }, (_, index) => message(600 + index)).join("\n")}\n`);
+		hub.handleInput("G");
+		assert(hub.render(100).join("\n").includes("MESSAGE-605"), "G shows the tail in the same frame, not on the next tick");
+		await Promise.resolve();
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

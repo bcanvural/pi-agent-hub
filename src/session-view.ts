@@ -128,6 +128,13 @@ export class SessionTail {
 		return this.historyPages > 0;
 	}
 
+	/** Whether the records are a generation behind the file. Releasing marks the
+	 * attachment stale without reading — so "did release do anything" is not the
+	 * question a caller wanting a current tail should be asking. This is. */
+	get needsReattach(): boolean {
+		return !this.started;
+	}
+
 	/** Whether the pane has gone as far back as it will go. The reader is not
 	 * stuck — the file is whole on disk and `y` hands it to pi — but the pane
 	 * must say which of the two "there is more above" states it is in. */
@@ -852,10 +859,10 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		// to pi belongs only to the second.
 		const parts: string[] = [];
 		if (tail.truncatedHead) parts.push("earlier conversation omitted");
-		// "entry", not "record": the pager stepped over these without parsing them,
-	// so it does not know whether they were conversation or the bookkeeping the
-	// pane never shows. Claiming a lost message would be a guess.
-	if (tail.skippedEntries > 0) parts.push(`${tail.skippedEntries} entr${tail.skippedEntries === 1 ? "y" : "ies"} too large to show`);
+		// "entry", not "record": the pager stepped over these without parsing
+		// them, so it does not know whether they were conversation or the
+		// bookkeeping the pane never shows. Claiming a lost message is a guess.
+		if (tail.skippedEntries > 0) parts.push(`${tail.skippedEntries} entr${tail.skippedEntries === 1 ? "y" : "ies"} too large to show`);
 		if (parts.length > 0) {
 			parts.push(tail.truncatedHead && !tail.historyCapped ? "scroll up for more" : "y copies the path to read it in pi");
 			all.unshift(options.dim(`↑ ${parts.join(" · ")}`));
