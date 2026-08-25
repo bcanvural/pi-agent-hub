@@ -27,7 +27,9 @@ that records a run's id and its child's session file. Its versioned
 cross-extension RPC (`subagents:rpc:v1:*` on pi's event bus) supplies the
 liveness badge alongside. The roster opens scoped to **this session** — the agents this conversation
 launched; `f` widens to the project (runs whose recorded cwd is the directory
-pi runs in), then the whole machine. The strip names the scope in force.
+pi runs in), then the whole machine. `t` toggles between the flat run list and a
+hierarchy tree displaying workflow steps and subagent parentage. The strip names
+the scope and view in force.
 
 ## Requirements
 
@@ -55,10 +57,11 @@ counting, and per conversation (a child's own spend, not its grandchildren's).
 
 | key | action |
 |---|---|
-| `↑`/`↓` or `J`/`K` | select a run |
-| `j`/`k`, `PgUp`/`PgDn` | scroll the conversation |
+| `↑`/`↓` or `j`/`k` | select a run |
+| `J`/`K`, `PgUp`/`PgDn` | scroll the conversation |
 | `u`/`d` | half-page up / down |
 | `g` / `G` | jump to the oldest retained record / back to the live tail |
+| `t` | toggle flat list ↔ hierarchy tree view |
 | `s` / `enter` | message the run — steers it live, or resumes a finished one |
 | `i` | interrupt (graceful, resumable) |
 | `D D` | stop the run (asks once) |
