@@ -129,7 +129,13 @@ export class SessionTail {
 		}
 		let chunk: Buffer;
 		try {
-			const buffer = Buffer.alloc(stat.size - this.offset);
+			// Bounded by the same window the initial attach uses: appends are
+			// hostile too. A timer delayed behind a busy event loop — or a
+			// child that wrote 200 MB while another run was selected — returns
+			// a delta as large as the file, and allocating all of it at once is
+			// a multi-hundred-megabyte spike inside the user's own session. The
+			// remainder is not lost; the next poll continues from the offset.
+			const buffer = Buffer.alloc(Math.min(MAX_TAIL_BYTES, stat.size - this.offset));
 			// Only what was actually read: a writer truncating between the stat
 			// and the read returns short, and trusting the requested length
 			// would advance past bytes that never arrived and feed the
