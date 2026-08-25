@@ -1404,6 +1404,10 @@ export class AgentHubComponent {
 		const offset = bottomOffsetOfRecord(this.tail, recordIndex, this.lastChatWidth || 80, this.chatOptions());
 		if (offset === undefined) return;
 		this.chatScroll = Math.max(0, offset - this.lastChatHeight);
+		// Landing on the tail is landing on the tail, however the reader got
+		// there: the pages go back, or following would be following a parked
+		// cursor.
+		if (this.chatScroll === 0 && this.tail.releaseHistory()) this.tail.poll();
 		this.follow = this.chatScroll === 0;
 		this.chatMemo = undefined;
 		this.setNotice(`match ${this.searchCursor + 1}/${this.searchMatches.length} · n older · N newer`, "info");
@@ -1452,10 +1456,13 @@ export class AgentHubComponent {
 		if (data === "\x1b[5~") return this.scrollChat(this.lastPaneHeight);
 		if (data === "\x1b[6~") return this.scrollChat(-this.lastPaneHeight);
 		if (data === "g") {
-			// Jump to the oldest retained record. The walk renders everything
-			// between the tail and the top once (bounded by MAX_RECORDS, warm
-			// afterwards — same cost class as a deep search jump), and render's
-			// clamp then converts "as far as possible" into the exact offset.
+			// Jump to the oldest loaded record; pressed again there, take one
+			// more page and land on the new oldest. Reaching the true start is
+			// a held key rather than one keypress that reads a whole session.
+			// The walk renders everything between the tail and the top once
+			// (warm afterwards — same cost class as a deep search jump), and
+			// render's clamp converts "as far as possible" into the offset.
+			if (this.atLoadedTop()) this.tail?.loadOlderPage();
 			this.chatScroll = Number.MAX_SAFE_INTEGER;
 			this.follow = false;
 			this.chatMemo = undefined;
@@ -1463,8 +1470,13 @@ export class AgentHubComponent {
 			return;
 		}
 		if (data === "G" || data === "\x1b[F" || data === "\x1b[4~") {
+			// Polled here rather than left to the timer: G means "show me the
+			// tail", and the forward cursor has been parked for as long as the
+			// pages were held.
+			if (this.tail?.releaseHistory()) this.tail.poll();
 			this.follow = true;
 			this.chatScroll = 0;
+			this.chatMemo = undefined;
 			this.tui.requestRender();
 			return;
 		}
@@ -1674,10 +1686,32 @@ export class AgentHubComponent {
 	 * tail", so a reader scrolled back through a growing conversation was
 	 * yanked to the bottom every time the child spoke. */
 	private scrollChat(delta: number): void {
-		this.chatScroll = Math.max(0, this.chatScroll + delta);
-		this.follow = this.chatScroll === 0;
+		// Upward motion that has nowhere left to go takes one page, then moves
+		// into it. One page per keypress: held keys page smoothly, and no
+		// single press reads a session on the loop serving the user's own
+		// conversation. Render never does this — it stays a function of state.
+		if (delta > 0 && this.atLoadedTop()) {
+			if (this.tail?.loadOlderPage()) this.chatMemo = undefined;
+		}
+		const next = Math.max(0, this.chatScroll + delta);
+		// Reaching the tail is what hands the pages back. History is a
+		// scroll-time transient: held past the moment the reader stops needing
+		// it, it becomes a cache, which needs eviction, which is how a live
+		// conversation silently stops.
+		if (next === 0 && this.tail?.releaseHistory()) this.tail.poll();
+		this.chatScroll = next;
+		this.follow = next === 0;
 		this.chatMemo = undefined;
 		this.tui.requestRender();
+	}
+
+	/** Whether the last frame showed everything resident and the reader is
+	 * already as far up as those records go — the point where the next upward
+	 * motion has to reach the file or do nothing. */
+	private atLoadedTop(): boolean {
+		const memo = this.chatMemo;
+		if (!this.tail?.truncatedHead || memo === undefined || !memo.atOldest) return false;
+		return this.chatScroll >= Math.max(0, memo.linesKnown - memo.height);
 	}
 
 	// ── render ──────────────────────────────────────────────────────────────
@@ -2149,6 +2183,11 @@ export class AgentHubComponent {
 				this.chatScroll = 0;
 				this.follow = true;
 				this.chatMemo = undefined;
+				// Free, and it must happen: this path sets follow, and
+				// following with pages held would follow a parked cursor. The
+				// reattaching read belongs to the next poll, not to this frame
+				// — a resize drag would otherwise pay one per column.
+				this.tail?.releaseHistory();
 			}
 		}
 
@@ -2260,7 +2299,15 @@ export class AgentHubComponent {
 		const filled = [...body];
 		while (filled.length < viewHeight) filled.push("");
 		const view = filled.slice(0, viewHeight);
-		if (this.chatScroll > 0) view.push(truncateToWidth(dim(`↓ ${this.chatScroll} newer lines · G to follow`), width));
+		if (this.chatScroll > 0) {
+			// The count is of lines that were resident when the reader left the
+			// tail. While pages are held the forward cursor is parked, so it is
+			// not a count of what the child has written since, and a number
+			// that means two different things depending on hidden state is the
+			// kind of label this pane does not print.
+			const parked = this.tail?.historyLoaded === true ? " · tail paused" : "";
+			view.push(truncateToWidth(dim(`↓ ${this.chatScroll} newer lines${parked} · G to follow`), width));
+		}
 		if (liveLines.length > 0) {
 			view.push(truncateToWidth(dim(`┈ live output (${sanitizeLine(path.basename(this.liveOutputFile ?? "output"))})`), width));
 			for (const line of liveLines) view.push(truncateToWidth(dim(line), width));

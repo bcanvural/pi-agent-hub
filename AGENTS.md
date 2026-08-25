@@ -16,9 +16,12 @@ DESIGN.md when they move.
 
 ```
 npm run typecheck        # tsc --noEmit — the only build gate; keep it clean
+npm run test:session-view # the chat reader and its history paging, standalone
 ```
 
-There is no test suite. Verification here is standalone execution:
+`test:session-view` builds synthetic sessions under a temp `TMPDIR`, which also
+moves `asyncRunsRoot()` — the hub scans for runs there, so the suite never
+reads a real session. Everything else is verified by standalone execution:
 
 ```
 node --input-type=module -e "
@@ -60,7 +63,14 @@ history.
    only the window (`buildChatWindow` walks newest-first and stops), cache per
    record, never cache a record whose tool calls lack results (it would freeze
    as permanently pending). Rebuilding everything blocked pi's event loop for
-   1.2s per child message once.
+   1.2s per child message once. **History is a scroll-time transient**: pages
+   load one per keypress, never from `render`, and are handed back the moment
+   the reader reaches the tail. Holding them makes the pane a cache, a cache
+   needs eviction, and eviction of the newest records is a live conversation
+   that silently stops — measured on an attempt that did exactly that. What
+   invalidates a cached record must be that record's own inputs; a global "the
+   results changed" counter re-renders every resident record on every tool
+   call, which is the cost the cache exists to avoid.
 6. **Honest labels.** The action row must say what actually happened —
    delivered vs queued vs parked vs view-only — and a notice about run A must
    never display under run B. When state can't be known, say unknown; never
@@ -98,7 +108,7 @@ history.
 |---|---|
 | `src/index.ts` | extension entry: registers `/hub`, mounts the overlay |
 | `src/hub.ts` | the panel: list, chat pane, composer, modes, actions, notices |
-| `src/session-view.ts` | SessionTail (incremental JSONL reader) + windowed rendering through pi's components |
+| `src/session-view.ts` | SessionTail (incremental JSONL reader, backward pager) + windowed rendering through pi's components |
 | `src/runs.ts` | run discovery: filtered scan of the artifact root, one row per step |
 | `src/rpc.ts` | client for pi-subagents' `subagents:rpc:v1:*` bridge |
 | `src/control-files.ts` | capability/ack readers + fallback inbox writers |

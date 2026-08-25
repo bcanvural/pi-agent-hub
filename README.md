@@ -31,6 +31,16 @@ pi runs in), then the whole machine. `t` toggles between the flat run list and a
 hierarchy tree displaying workflow steps and subagent parentage. The strip names
 the scope and view in force.
 
+The chat pane opens on the newest 4 MiB / 400 records of a child's session.
+Scrolling up past that boundary reads one older page per keypress, and `g`
+lands on the oldest record loaded so far — press it again to take another page.
+The pane goes back 8 pages or 1600 records, whichever comes first, and then
+says so: past that, `y` copies the session path and pi opens the whole thing.
+Returning to the live tail — `G`, or simply scrolling back down — hands the
+pages back, so nothing accumulates behind you. While you are reading history
+the pane stops consuming the child's new output and says `tail paused`; `G`
+catches up in one step.
+
 ## Requirements
 
 - [pi](https://github.com/earendil-works/pi) ≥ 0.83 (developed against 0.84.x)
@@ -60,7 +70,7 @@ counting, and per conversation (a child's own spend, not its grandchildren's).
 | `↑`/`↓` or `j`/`k` | select a run |
 | `J`/`K`, `PgUp`/`PgDn` | scroll the conversation |
 | `u`/`d` | half-page up / down |
-| `g` / `G` | jump to the oldest retained record / back to the live tail |
+| `g` / `G` | oldest loaded record, then a page further back / the live tail |
 | `t` | toggle flat list ↔ hierarchy tree view |
 | `s` / `enter` | message the run — steers it live, or resumes a finished one |
 | `i` | interrupt (graceful, resumable) |

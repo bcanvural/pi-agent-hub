@@ -12,13 +12,26 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 
-/** Only this much of a large session is read, from the end. Sessions here run
- * to megabytes; the pane is a viewer, not an archaeologist. */
+/** Only this much of a large session is read, from the end, on attach — and
+ * the most any one poll takes from a growing one. Sessions here run to
+ * megabytes; the pane opens on the newest window and walks back from there. */
 const MAX_TAIL_BYTES = 4 * 1024 * 1024;
 
-/** Newest records rendered. Rendering is rebuilt whole on change, so the
- * bound is what keeps a long-lived child affordable. */
+/** Newest records rendered from the attach window. Rendering is rebuilt whole
+ * on change, so the bound is what keeps a long-lived child affordable. */
 const MAX_RECORDS = 400;
+
+/** One user-requested step back. Sized to be read and parsed inside a single
+ * keypress; a JSONL line longer than this cannot be completed by joining pages
+ * and is skipped whole rather than held in a buffer a foreign writer grows. */
+const HISTORY_PAGE_BYTES = 1024 * 1024;
+
+/** How far back the pane goes before it hands off to pi (`y` copies the path).
+ * The ceiling is not memory, it is the walk: a search jump renders every record
+ * between the viewport and the tail, at roughly a millisecond each on a real
+ * session, and that cost is paid on the host's event loop. */
+const MAX_HISTORY_PAGES = 8;
+const MAX_HISTORY_RECORDS = 1600;
 
 /** How much of the consumed tail is remembered to detect a rewrite. */
 const ANCHOR_BYTES = 64;
@@ -35,6 +48,20 @@ interface SessionRecord {
 	} & Record<string, unknown>;
 }
 
+/** One JSONL line, or nothing. Sessions interleave message records with
+ * bookkeeping (model_change, session_info, …); the pane shows conversation. */
+function messageRecord(line: Buffer): SessionRecord | undefined {
+	const text = line.toString("utf8").trim();
+	if (!text) return undefined;
+	try {
+		const record = JSON.parse(text) as SessionRecord;
+		return record.type === "message" && record.message ? record : undefined;
+	} catch {
+		// A malformed line is someone else's bug mid-write; skip it.
+		return undefined;
+	}
+}
+
 /** Incremental reader for a session JSONL file someone else is writing.
  *
  * Appends are consumed from a byte offset; a shrinking file (rewritten or
@@ -44,11 +71,33 @@ interface SessionRecord {
 export class SessionTail {
 	readonly records: SessionRecord[] = [];
 	readonly filePath: string;
-	truncatedHead = false;
 	/** False once the file has gone missing — the pane says so rather than
 	 * showing an empty conversation and letting the reader assume silence. */
 	fileExists = true;
 	private offset = 0;
+	/** Where `records[0]`'s line begins in the file — or, until the first
+	 * record after a mid-file attach, the byte after the seam newline.
+	 * Everything before it is on disk and not resident, so `truncatedHead` is
+	 * exactly this being non-zero: the marker that says history exists and the
+	 * pager that goes and gets it read the same number and cannot disagree. */
+	private headOffset = 0;
+	/** Parallel to `records`. A backward page has to stop on a line boundary,
+	 * and the only boundary it can trust is one this reader parsed: the
+	 * 400-record cap drops records from INSIDE the attach window, so the byte
+	 * the window started at is not the byte the retained records start at. */
+	private readonly recordOffsets: number[] = [];
+	private historyPages = 0;
+	private historyRecords = 0;
+	/** Set when a page landed inside a line longer than a page. Such a line is
+	 * skipped whole rather than joined across pages: joining means holding a
+	 * buffer whose size is chosen by another process, and a line that large is
+	 * machine output the pane caps at render anyway. */
+	private skippingOversized = false;
+	/** How many lines the backward pages stepped over because no line began
+	 * inside a whole page. History with a hole in it must not read as history
+	 * without one, and the count is the only honest thing to say about a record
+	 * that was never parsed. */
+	private oversizedSkipped = 0;
 	private leftover: Buffer = Buffer.alloc(0);
 	private skipFirstLine = false;
 	private started = false;
@@ -67,6 +116,30 @@ export class SessionTail {
 
 	constructor(filePath: string) {
 		this.filePath = filePath;
+	}
+
+	/** Whether anything before the resident records is still on disk. */
+	get truncatedHead(): boolean {
+		return this.headOffset > 0;
+	}
+
+	/** Whether the reader is holding pages the tail would otherwise not have. */
+	get historyLoaded(): boolean {
+		return this.historyPages > 0;
+	}
+
+	/** Whether the pane has gone as far back as it will go. The reader is not
+	 * stuck — the file is whole on disk and `y` hands it to pi — but the pane
+	 * must say which of the two "there is more above" states it is in. */
+	get historyCapped(): boolean {
+		return this.truncatedHead && (this.historyPages >= MAX_HISTORY_PAGES || this.historyRecords >= MAX_HISTORY_RECORDS);
+	}
+
+	/** Records the backward pages could not parse. Non-zero means the loaded
+	 * history has a hole in it, and the pane says so where it says how much of
+	 * the conversation is above. */
+	get skippedRecords(): number {
+		return this.oversizedSkipped;
 	}
 
 	/** Whether the bytes immediately before the offset are still the ones this
@@ -109,23 +182,45 @@ export class SessionTail {
 		}
 		this.identity = identity;
 		if (this.started && !this.anchorHolds()) this.started = false;
+		let reset = false;
 		if (!this.started || stat.size < this.offset) {
+			reset = true;
 			this.records.length = 0;
+			this.recordOffsets.length = 0;
+			this.historyPages = 0;
+			this.historyRecords = 0;
+			this.skippingOversized = false;
+			this.oversizedSkipped = 0;
 			this.leftover = Buffer.alloc(0);
-			this.truncatedHead = stat.size > MAX_TAIL_BYTES;
-			this.offset = this.truncatedHead ? stat.size - MAX_TAIL_BYTES : 0;
+			const midFile = stat.size > MAX_TAIL_BYTES;
+			this.offset = midFile ? stat.size - MAX_TAIL_BYTES : 0;
+			this.headOffset = this.offset;
 			// A mid-file start lands mid-line; the first newline is the seam.
-			this.skipFirstLine = this.truncatedHead;
+			this.skipFirstLine = midFile;
 			this.anchor = Buffer.alloc(0);
 			this.started = true;
 		}
-		if (stat.size === this.offset) return false;
+		// The forward cursor parks while the reader is holding history pages.
+		//
+		// The reader is by construction not at the tail — reaching it is what
+		// hands the pages back — so nothing being drawn is waiting on these
+		// bytes. Consuming them anyway would mean either growing the resident
+		// set without a bound, or trimming it: from the front, which eats the
+		// history under the reader, or from the back, which is a live
+		// conversation that silently stops. Parking costs a stale "newer
+		// lines" count, which the pane says out loud, and nothing else: the
+		// offset does not move, so no byte is skipped, and the checks above
+		// still see a rewrite and reset through it.
+		if (this.historyPages > 0) return reset;
+		if (stat.size === this.offset) return reset;
 
+		const chunkStart = this.offset;
+		const dataStart = chunkStart - this.leftover.length;
 		let fd: number;
 		try {
 			fd = fs.openSync(this.filePath, "r");
 		} catch {
-			return false;
+			return reset;
 		}
 		let chunk: Buffer;
 		try {
@@ -144,11 +239,11 @@ export class SessionTail {
 			chunk = read === buffer.length ? buffer : buffer.subarray(0, Math.max(0, read));
 			this.offset += chunk.length;
 		} catch {
-			return false;
+			return reset;
 		} finally {
 			fs.closeSync(fd);
 		}
-		if (chunk.length === 0) return false;
+		if (chunk.length === 0) return reset;
 		// Carried forward, not taken from this chunk alone: a writer flushing a
 		// partial line delivers a handful of bytes, and anchoring on those would
 		// leave a rewrite only those few bytes to match by chance. Copied, not
@@ -164,7 +259,7 @@ export class SessionTail {
 		const lastNewline = data.lastIndexOf(0x0a);
 		if (lastNewline === -1) {
 			this.leftover = data === chunk ? Buffer.from(data) : data;
-			return false;
+			return reset;
 		}
 		// Copied for the same reason as the anchor: a view would pin the whole
 		// read alive, and a poll landing mid-write leaves a partial line every
@@ -172,31 +267,175 @@ export class SessionTail {
 		// bytes, and a child that died mid-write never completes the line.
 		this.leftover = Buffer.from(data.subarray(lastNewline + 1));
 
+		// Walked by byte position rather than split into strings, because every
+		// record's offset is what a backward page later stops at. Splitting a
+		// decoded string cannot say where a line began: one multi-byte code
+		// point in a record ahead of it moves the answer.
 		let appended = false;
-		for (let line of data.subarray(0, lastNewline).toString("utf8").split("\n")) {
+		let lineStart = 0;
+		while (lineStart <= lastNewline) {
+			const newline = data.indexOf(0x0a, lineStart);
+			const line = data.subarray(lineStart, newline);
+			const lineBegin = dataStart + lineStart;
+			const lineEnd = dataStart + newline + 1;
+			lineStart = newline + 1;
 			if (this.skipFirstLine) {
 				this.skipFirstLine = false;
+				// The seam line is half a record. What follows it is the
+				// earliest byte this reader can honestly claim to hold.
+				this.headOffset = lineEnd;
 				continue;
 			}
-			line = line.trim();
-			if (!line) continue;
-			try {
-				const record = JSON.parse(line) as SessionRecord;
-				// Sessions interleave message records with bookkeeping
-				// (model_change, session_info, …); the pane shows conversation.
-				if (record.type === "message" && record.message) {
-					this.records.push(record);
-					appended = true;
-				}
-			} catch {
-				// A malformed line is someone else's bug mid-write; skip it.
-			}
+			const record = messageRecord(line);
+			if (!record) continue;
+			this.records.push(record);
+			this.recordOffsets.push(lineBegin);
+			appended = true;
 		}
 		if (this.records.length > MAX_RECORDS) {
 			this.records.splice(0, this.records.length - MAX_RECORDS);
-			this.truncatedHead = true;
+			this.recordOffsets.splice(0, this.recordOffsets.length - MAX_RECORDS);
+			// The head follows the trim: these records are inside the window
+			// that was read, so the byte the read started at is behind them and
+			// a page starting there would hand back records already resident.
+			this.headOffset = this.recordOffsets[0]!;
 		}
-		return appended;
+		return appended || reset;
+	}
+
+	/** Take one bounded page of older lines and prepend what parses. True when
+	 * anything moved — records, the head, or the attachment underneath.
+	 *
+	 * Called once per user motion, never from render: a page is a synchronous
+	 * read and parse on the same event loop that serves the user's own
+	 * conversation, and a keypress is the only thing that should schedule one. */
+	loadOlderPage(): boolean {
+		if (!this.started || !this.fileExists) return false;
+		if (this.headOffset <= 0 || this.historyCapped) return false;
+		let stat: fs.Stats;
+		try {
+			stat = fs.statSync(this.filePath);
+		} catch {
+			const had = this.fileExists;
+			this.fileExists = false;
+			return had;
+		}
+		// The bytes behind the head are the ones this reader consumed only if
+		// this is still the file it consumed them from. Anything else and the
+		// forward path owns the recovery — one reset, one reattach, no history.
+		if (`${stat.ino}:${stat.dev}:${Math.trunc(stat.birthtimeMs)}` !== this.identity || stat.size < this.offset || !this.anchorHolds()) {
+			this.started = false;
+			this.poll();
+			return true;
+		}
+
+		const end = this.headOffset;
+		const start = Math.max(0, end - HISTORY_PAGE_BYTES);
+		let fd: number;
+		try {
+			fd = fs.openSync(this.filePath, "r");
+		} catch {
+			return false;
+		}
+		let page: Buffer;
+		try {
+			const buffer = Buffer.alloc(end - start);
+			const read = fs.readSync(fd, buffer, 0, buffer.length, start);
+			// A short read did not reach the head. Prepending what arrived
+			// would splice a hole into the middle of the conversation and
+			// present it as continuous; leave every cursor alone and let the
+			// next keypress try again.
+			if (read !== buffer.length) return false;
+			page = buffer;
+		} catch {
+			return false;
+		} finally {
+			fs.closeSync(fd);
+		}
+		this.historyPages++;
+
+		if (this.skippingOversized) {
+			// Still inside the long line. Its beginning is this page's last
+			// newline, or further back than this page reaches.
+			const lastNewline = page.lastIndexOf(0x0a);
+			if (lastNewline === -1) {
+				this.headOffset = start;
+				if (start === 0) {
+					this.skippingOversized = false;
+					this.oversizedSkipped++;
+				}
+				return true;
+			}
+			this.skippingOversized = false;
+			this.oversizedSkipped++;
+			this.headOffset = start + lastNewline + 1;
+			return true;
+		}
+
+		// A page begins mid-line unless it begins at the file. That partial
+		// first line is not joined to anything: the next page re-reads it
+		// whole, which costs a page and holds no buffer between keypresses.
+		let scanFrom = 0;
+		if (start > 0) {
+			const firstNewline = page.indexOf(0x0a);
+			// The page ends on a newline by construction, so a page whose only
+			// newline is its last byte contains no line start at all: one line
+			// spans the whole page and is longer than the ceiling.
+			if (firstNewline === -1 || firstNewline === page.length - 1) {
+				this.skippingOversized = true;
+				this.headOffset = start;
+				return true;
+			}
+			scanFrom = firstNewline + 1;
+		}
+
+		const older: SessionRecord[] = [];
+		const olderOffsets: number[] = [];
+		let lineStart = scanFrom;
+		while (lineStart < page.length) {
+			const newline = page.indexOf(0x0a, lineStart);
+			if (newline === -1) break;
+			const record = messageRecord(page.subarray(lineStart, newline));
+			if (record) {
+				older.push(record);
+				olderOffsets.push(start + lineStart);
+			}
+			lineStart = newline + 1;
+		}
+
+		let nextHead = start + scanFrom;
+		const room = Math.max(0, MAX_HISTORY_RECORDS - this.historyRecords);
+		if (older.length > room) {
+			// Tiny records put thousands in one page. Keep the newest that fit
+			// and stop the head at the earliest one actually kept, so the cap
+			// never hides a record behind an offset that claims to cover it.
+			older.splice(0, older.length - room);
+			olderOffsets.splice(0, olderOffsets.length - room);
+			nextHead = olderOffsets[0] ?? this.headOffset;
+		}
+		this.headOffset = nextHead;
+		if (older.length > 0) {
+			this.records.unshift(...older);
+			this.recordOffsets.unshift(...olderOffsets);
+			this.historyRecords += older.length;
+		}
+		return true;
+	}
+
+	/** Hand the pages back and reattach to the newest window on the next poll.
+	 *
+	 * Not a splice back to what was resident before: the forward cursor was
+	 * parked while the pages were held, so the file has moved on, and replaying
+	 * everything written meanwhile to arrive where one seek lands is work with
+	 * nobody waiting for it. Cheap enough to call from anywhere — the read
+	 * belongs to the next poll, not to this frame. */
+	releaseHistory(): boolean {
+		if (this.historyPages === 0) return false;
+		this.historyPages = 0;
+		this.historyRecords = 0;
+		this.skippingOversized = false;
+		this.started = false;
+		return true;
 	}
 }
 
@@ -326,7 +565,46 @@ interface GroupCacheEntry {
 	width: number;
 	expanded: boolean;
 	cwd: string;
+	/** The result objects this render drew, in call order. Paging older records
+	 * in can change which result a call id resolves to, and a cached record
+	 * would otherwise keep showing the one it was drawn with. Comparing the
+	 * objects catches exactly that; a global "results changed" counter in the
+	 * key would instead evict every cached record every time any child emitted
+	 * any tool result, which is the cost this cache exists to avoid. */
+	results: Array<NonNullable<SessionRecord["message"]> | undefined>;
 	lines: string[];
+}
+
+/** The results a record's calls resolve to right now, in call order. */
+function resultsUsedBy(record: SessionRecord, resultsByCallId: ResultsById): Array<NonNullable<SessionRecord["message"]> | undefined> {
+	const content = record.message?.content;
+	if (!Array.isArray(content)) return [];
+	const used: Array<NonNullable<SessionRecord["message"]> | undefined> = [];
+	for (const block of content) {
+		if (typeof block !== "object" || block === null) continue;
+		const call = block as { type?: string; id?: string };
+		if (call.type !== "toolCall") continue;
+		used.push(typeof call.id === "string" ? resultsByCallId.get(call.id) : undefined);
+	}
+	return used;
+}
+
+/** Whether a cached entry was drawn with the results in force now. Walks the
+ * blocks rather than rebuilding the list, so the common record — no tool calls
+ * at all — costs one length check. */
+function resultsUnchanged(record: SessionRecord, resultsByCallId: ResultsById, cached: readonly unknown[]): boolean {
+	const content = record.message?.content;
+	if (!Array.isArray(content)) return cached.length === 0;
+	let index = 0;
+	for (const block of content) {
+		if (typeof block !== "object" || block === null) continue;
+		const call = block as { type?: string; id?: string };
+		if (call.type !== "toolCall") continue;
+		const result = typeof call.id === "string" ? resultsByCallId.get(call.id) : undefined;
+		if (index >= cached.length || cached[index] !== result) return false;
+		index++;
+	}
+	return index === cached.length;
 }
 
 /** Rendered lines per record, keyed on the record object itself, so scrolling
@@ -519,14 +797,14 @@ function groupLines(record: SessionRecord, resultsByCallId: ResultsById, width: 
 	// builds fresh records and cannot collide.
 	const pending = unresolvedCalls(record, resultsByCallId);
 	const cached = pending ? undefined : groupCache.get(record);
-	if (cached && cached.width === width && cached.expanded === expanded && cached.cwd === options.cwd) return cached.lines;
+	if (cached && cached.width === width && cached.expanded === expanded && cached.cwd === options.cwd && resultsUnchanged(record, resultsByCallId, cached.results)) return cached.lines;
 	let lines: string[];
 	try {
 		lines = renderRecord(record, resultsByCallId, width, options, expanded);
 	} catch (error) {
 		lines = [options.dim(`⚠ unreadable record: ${error instanceof Error ? error.message : String(error)}`)];
 	}
-	if (!pending) groupCache.set(record, { width, expanded, cwd: options.cwd, lines });
+	if (!pending) groupCache.set(record, { width, expanded, cwd: options.cwd, results: resultsUsedBy(record, resultsByCallId), lines });
 	return lines;
 }
 
@@ -561,8 +839,18 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 	}
 	if (atOldest) {
 		while (all.length > 0 && !(all.at(-1) ?? "").trim()) all.pop();
-		if (tail.truncatedHead) {
-			all.unshift(options.dim("↑ earlier conversation omitted"));
+		// Three things the top of the window may have to admit, in one row:
+		// that the conversation starts above it, that a record inside what it
+		// DOES show could not be parsed, and which of the two the reader can do
+		// something about. A reader who can keep scrolling and a reader who has
+		// reached the pane's limit need different next moves, and the handoff
+		// to pi belongs only to the second.
+		const parts: string[] = [];
+		if (tail.truncatedHead) parts.push("earlier conversation omitted");
+		if (tail.skippedRecords > 0) parts.push(`${tail.skippedRecords} record${tail.skippedRecords === 1 ? "" : "s"} too large to show`);
+		if (parts.length > 0) {
+			parts.push(tail.truncatedHead && !tail.historyCapped ? "scroll up for more" : "y copies the path to read it in pi");
+			all.unshift(options.dim(`↑ ${parts.join(" · ")}`));
 			for (const span of spans) {
 				span.start += 1;
 				span.end += 1;

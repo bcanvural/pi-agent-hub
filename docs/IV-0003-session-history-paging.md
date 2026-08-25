@@ -1,6 +1,6 @@
 # IV-0003 — Session History Paging
 
-**Status:** design accepted; implementation pending  
+**Status:** implemented; awaiting review rounds  
 **Review status:** design: reviewed against PR #1 (see Evidence); implementation: 3-pass gauntlet pending  
 **Root:** this document  
 **Scope:** the chat pane's reach into a child's session file before the retained tail
@@ -64,15 +64,38 @@ A reader can:
 ### History is a scroll-time transient, released at the tail
 
 Pages accumulate while the reader is scrolled up and are dropped the moment
-the reader returns to the live tail — by `G`, or by scrolling until the
-bottom-relative offset is 0. Release is implemented as a fresh bounded
-attach (`started = false; poll()`), the already-proven path; it costs one
-4 MiB read on a user keypress and restores every invariant of today's pane.
+the reader returns to the live tail — by `G`, by scrolling until the
+bottom-relative offset is 0, by a search jump that lands there, or by the
+width change that already yanks the pane to the tail on a resize.
 
-Consequences that follow from this single rule: nothing is ever evicted
-under a reader, so there is no frozen tail and no false bottom; following a
-live child costs what it costs today; memory is bounded and does not outlive
-the scroll; no epochs are needed to reconcile hub state with the tail.
+`releaseHistory()` only marks the attachment stale (`started = false`) and
+forgets the page bookkeeping; the reattaching read belongs to whoever wants it
+promptly. Input handlers call `poll()` straight after, because `G` means "show
+me the tail now". The resize path does not, so a drag never pays a read per
+column — the 500 ms timer catches it. This is what keeps `render` free of I/O.
+
+Consequences that follow from this single rule: nothing is ever evicted under
+a reader, so there is no frozen tail and no false bottom; following a live
+child costs what it costs today; memory is bounded and does not outlive the
+scroll; no epochs are needed to reconcile hub state with the tail.
+
+### The forward cursor parks while pages are held
+
+Records are contiguous, so a bounded resident set can only drop from one of
+two ends, and while history is loaded both ends are wrong: the front is the
+history the reader is looking at, the back is the live conversation. The third
+option is not to consume at all. While `historyPages > 0`, `poll()` still
+stats, still checks identity and the anchor, and still resets through a
+rewrite — it just does not advance the offset. No byte is skipped, so the
+release reattaches to a file it never misread.
+
+This is only sound because holding pages implies not following: reaching the
+tail is exactly what releases them. Every path that sets `follow` releases
+first, which is why the search jump and the resize path release too.
+
+The cost is that the `↓ N newer lines` count stops growing while the reader
+reads. The pane says `tail paused` next to it rather than letting one number
+mean two different things depending on hidden state.
 
 ### One scroll model: bottom-relative
 
@@ -96,35 +119,40 @@ chatScroll`) converts "as far as possible" into the exact offset, as today.
 
 - `HISTORY_PAGE_BYTES = 1 MiB`
 - `MAX_HISTORY_PAGES = 8` (≈ 8 MiB of history beyond the 4 MiB tail)
-- `MAX_RESIDENT_RECORDS = 2000` (binds only for tiny-record sessions)
+- `MAX_HISTORY_RECORDS = 1600` (binds first on tiny-record sessions; with the
+  400-record attach window the resident set tops out at 2000)
 
-Rationale: at ~1.3 ms/record the worst cold search jump is ~2.6 s (today
-~0.5 s) — user-invoked, warm afterwards, and the price of "going back in
-time so much". Tune both constants together; they are the only knobs.
+Rationale: the ceiling is the walk, not the bytes. A search jump renders every
+record between the viewport and the tail; 2000 measured 2 ms cold on markdown
+and tool-result records and 0 ms warm, and heavier records cost more. Tune the
+two constants together; they are the only knobs.
 
-While the head is still truncated the bottom-relative marker reads
-`↑ earlier conversation omitted · scroll up for more`; once a cap binds it
-reads `↑ earlier conversation omitted · y copies the path to read it in pi`.
-Both pass through `truncateToWidth`.
+The top marker is assembled from what is actually true, in one row: that the
+conversation continues above (`earlier conversation omitted`), that a record
+inside what IS shown could not be parsed (`N records too large to show`), and
+which of `scroll up for more` / `y copies the path to read it in pi` the
+reader can act on. It passes through `truncateToWidth` with every other row.
 
-### No front trim while history is loaded
+### A cached render is invalidated by its own inputs
 
-The 400-record trim runs only when no history pages are loaded. While the
-reader is scrolled up on a live child, appends accumulate at the end (bounded
-by the child's output during that time) rather than eating loaded history
-from the front; the release at the tail restores the bound. Trimming from the
-front under a reader was the mechanism behind PR #1's wiped search matches and
-yanked position (see Evidence); evicting from the back was the mechanism
-behind its frozen tail.
+Paging older records in can change which result a tool call id resolves to.
+The cache entry therefore remembers the result objects that record's calls
+actually drew, and a lookup compares them; a record with no calls costs one
+length check. A global "the results changed" counter in the key would be
+simpler to write and would evict every resident record every time any child
+emitted any tool result — measured at 2.7 ms → 17.9 ms per frame for a
+scrolled-back reader on the attempt that did it that way.
 
 ### `SessionTail` shape
 
 New state: `headOffset` (byte offset where the earliest retained record's
 line begins — before the first record after a mid-file attach, the byte after
 the seam newline), `recordOffsets: number[]` parallel to `records`,
-`historyPages`, `skippingOversized`. `truncatedHead` becomes a getter:
-`headOffset > 0`. No parallel byte sizes, no resident-byte accounting, no
-result-map generations, no epochs, no test hooks.
+`historyPages`, `historyRecords`, `skippingOversized`, `oversizedSkipped`.
+`truncatedHead` becomes a getter: `headOffset > 0`, so the marker that claims
+history exists and the pager that goes and gets it read one number. No
+parallel byte sizes, no resident-byte accounting, no result-map generations,
+no epochs, no test hooks.
 
 `loadOlderPage(): boolean` — true when records or `headOffset` changed:
 
@@ -187,7 +215,9 @@ Landed as their own commits ahead of this work, credited to #1:
    (load) or on return to the tail (release) or on a detected rewrite (reset).
 6. Search matches survive appends; only trimmed or released records are
    pruned, lazily, as today.
-7. Reads only. No new write surface (AGENTS.md invariant 4).
+7. History with a hole in it does not read as history without one: a line no
+   page could parse is counted and named where the omission is named.
+8. Reads only. No new write surface (AGENTS.md invariant 4).
 
 ## Implementation locations and consumers
 
@@ -198,7 +228,10 @@ Landed as their own commits ahead of this work, credited to #1:
   offset reaches 0), `g` handler (load when already at the oldest), `G`
   handler (release), width-change reset (release), nothing else.
 - `scripts/test-session-view.ts` — standalone harness (below); `package.json`
-  `test:session-view`; `tsconfig.json` includes both `scripts/*.ts` harnesses.
+  `test:session-view`; `tsconfig.json` includes `scripts`. The harness points
+  `TMPDIR` at its own sandbox before constructing a hub, which moves
+  `asyncRunsRoot()` with it — so hub-level scenarios run against synthetic runs
+  without a dependency-injection seam existing in production for tests to use.
 - `README.md` — key table (`g`: oldest loaded, again loads a page), one
   paragraph on paging and the caps; `AGENTS.md` — Commands (`npm run
   test:session-view`), Layout (`session-view.ts` pages history), invariant 5
@@ -246,30 +279,56 @@ theme, a synthetic `status.json` under a temp `runsRoot`, and `handleInput("f")`
 to enter project scope. Timer-driven polls need a ~650 ms wait
 (`TAIL_POLL_MS = 500`).
 
-### Harness for this implementation (`npm run test:session-view`)
+### Harness (`npm run test:session-view`)
 
-Standalone, synthetic fixtures only, each block cleans up in `finally`:
+Eleven scenarios, synthetic fixtures only, each cleaned up in `finally`:
 
-1. >4 MiB session: attach shows the newest 400; scroll-up at the boundary
-   loads one page per keypress; repeated loads reach byte zero; ids across
-   every seam are contiguous with no duplicates.
-2. <4 MiB but >400 records: the 400-cap seam is pageable.
-3. A >1 MiB line straddling a page boundary is skipped; its neighbours
-   survive; a malformed line is skipped; a UTF-8 code point split across two
-   appends lands exactly once.
-4. Caps: paging stops at `MAX_HISTORY_PAGES` / `MAX_RESIDENT_RECORDS`;
-   `historyCapped` is true; the marker carries the `y` hint.
-5. Release: `G`, and scrolling back to offset 0, both restore
-   `records.length ≤ 400` and `historyPages === 0`.
-6. Live child while scrolled up: appends do not trim loaded pages; search
-   matches survive an append; `n` still jumps.
-7. Rewrite/replacement while scrolled up resets and drops history; the pane
-   shows the fresh tail, never a stitched transcript.
-8. `g` when already at the oldest loads a page and lands on the new oldest.
-9. Follow mode after a load-and-release cycle keeps following through
-   thousands of appends (the #1 freeze, as a regression test).
+1. A 6 MiB session pages back to byte zero; ids are contiguous across every
+   seam, with nothing dropped and nothing handed back twice.
+2. Records dropped by the 400-record cap — which sit *inside* the bytes the
+   attach already read — are reachable exactly once.
+3. Forward hostility: a malformed line, and a UTF-8 code point split across
+   two appends landing exactly once.
+4. A line longer than a whole page is stepped over, counted, and named; the
+   records on either side of it survive.
+5. Paging stops at the record ceiling, reports `historyCapped`, does no
+   further reads, and the marker hands off to pi.
+6. Returning to the tail releases history by `G` and by scrolling down; both
+   drop `tail paused` and land on the newest record.
+7. A live child cannot move a reader who is in history, nor wipe their search;
+   `n` still jumps, and `G` catches up with everything written meanwhile.
+8. A same-path replacement under loaded history reattaches instead of
+   splicing, and pages the new file on its own bytes.
+9. `g` lands on the oldest loaded record, then takes one page per press to the
+   true start, where it stops claiming there is more above.
+10. Following survives a visit to history through thousands of later appends —
+    the regression this design exists to prevent.
+11. A paged-in result replaces the cached render drawn from a later one.
+
+### Measured against the implementation
+
+Synthetic fixtures, Node 26, this machine. The PR #1 column is the same probe
+against `16ff408`.
+
+| | this branch | PR #1 |
+|---|---|---|
+| live-child search across one append | 10 matches → 10, `n` works | 50 → 0, `n` dead |
+| scrolled-back frame after one tool result | 2.0 → 3.8 ms | 2.7 → 17.9 ms |
+| cold search jump at full paging depth | 2 ms (2000 resident, 0 ms warm) | 1177 ms (8192 resident) |
+| paused at the oldest loaded record | marker present, `K` loads the next page | no marker, `K` loaded nothing |
+| heap after paging a 3 MiB session | +6 MB, returned on `G` (2000 → 400 records) | +60 MB, still held after `G` |
 
 ## Revision notes
 
-- Created from the review of PR #1; design accepted, implementation pending
-  the model swap and the 3-pass gauntlet.
+- Created from the review of PR #1.
+- Implemented. Three decisions moved during implementation, all in the
+  direction of less state: `releaseHistory()` marks the attachment stale
+  instead of reattaching, so it is free enough to call from the resize path
+  and `render` stays I/O-free; the forward cursor parks while pages are held,
+  which retired the "no front trim while history is loaded" rule and with it
+  the question of what bounds appends arriving behind a reader; and the group
+  cache validates against the result objects a record actually drew, which
+  made paging safe without the generation counter this document had ruled out
+  but not replaced. Records too large to page are counted and named — the
+  first draft skipped them silently.
+- Still open: the 3-pass adversarial gauntlet.

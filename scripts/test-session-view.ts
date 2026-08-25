@@ -1,0 +1,438 @@
+// Standalone verification for the chat pane's reader and its history paging.
+//
+//   npm run test:session-view
+//
+// Every fixture is synthetic and lives under a temp TMPDIR, which also moves
+// `asyncRunsRoot()`: the hub scans for runs there instead of the machine's real
+// artifact root, so the suite never reads a real session or writes anywhere but
+// its own sandbox. TMPDIR is set before the hub is ever constructed — nothing
+// in the modules below captures a temp path at import time.
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import assert from "node:assert/strict";
+
+const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "hub-session-view-"));
+process.env.TMPDIR = SANDBOX;
+
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { AgentHubComponent } from "../src/hub.ts";
+import { asyncRunsRoot } from "../src/runs.ts";
+import { buildChatWindow, SessionTail } from "../src/session-view.ts";
+
+// Components throw without a theme.
+initTheme("dark");
+
+const TAIL_POLL_MS = 500;
+
+function fixture(name: string): string {
+	return fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
+}
+
+function message(id: number, padding = ""): string {
+	return JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${id}` }, ...(padding ? { padding } : {}) });
+}
+
+/** A session of `count` records, `MESSAGE-0` first, plus the header line every
+ * real session opens with. */
+function writeSession(file: string, count: number, padding = ""): void {
+	const lines = [JSON.stringify({ type: "session-info", id: "synthetic" })];
+	for (let index = 0; index < count; index++) lines.push(message(index, padding));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
+
+function recordId(record: { message?: { content?: unknown } }): number {
+	const match = /^MESSAGE-(\d+)$/.exec(String(record.message?.content));
+	assert(match, `unexpected record: ${String(record.message?.content)}`);
+	return Number(match[1]);
+}
+
+function ids(tail: SessionTail): number[] {
+	return tail.records.map(record => recordId(record));
+}
+
+function renderedIds(frame: string): number[] {
+	return [...frame.matchAll(/MESSAGE-(\d+)/g)].map(match => Number(match[1]));
+}
+
+function assertRange(actual: number[], first: number, last: number, what: string): void {
+	assert.deepEqual(actual, Array.from({ length: last - first + 1 }, (_, index) => first + index), what);
+}
+
+/** Page back until the reader runs out of file or out of budget. */
+function pageToStart(tail: SessionTail, limit = 40): number {
+	let pages = 0;
+	while (tail.truncatedHead && !tail.historyCapped) {
+		assert(pages++ < limit, "backward paging must make progress on every call");
+		assert(tail.loadOlderPage(), "a page that is not capped and not at the start must move something");
+	}
+	return pages;
+}
+
+const renderOptions = (cwd: string, viewHeight = 24) => ({
+	tui: { requestRender: () => {} } as never,
+	cwd,
+	expandedTools: false,
+	dim: (text: string) => text,
+	viewHeight,
+	scroll: 0,
+});
+
+function hubFor(sessionFile: string, cwd: string, agent: string, state = "complete"): AgentHubComponent {
+	const runDir = path.join(asyncRunsRoot(), agent);
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+		runId: `${agent}-run`,
+		state,
+		cwd,
+		startedAt: Date.now(),
+		steps: [{ agent, status: state, sessionFile }],
+	}));
+	const tui = { terminal: { rows: 40 }, requestRender: () => {} };
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const events = { on: () => () => {}, emit: () => {} };
+	const hub = new AgentHubComponent(tui as never, theme as never, events as never, () => {}, cwd);
+	// The default scope is this pi session, which a synthetic run has no
+	// identity in; f widens to the project, where the recorded cwd matches.
+	hub.handleInput("f");
+	return hub;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+const passed: string[] = [];
+async function scenario(name: string, run: (root: string) => void | Promise<void>): Promise<void> {
+	const root = fixture("hub-sv");
+	try {
+		await run(root);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+	passed.push(name);
+	console.log(`✓ ${name}`);
+}
+
+// 1 ── A session past the attach window pages back to its first byte, and the
+// seams between pages neither drop a record nor hand one back twice.
+await scenario("a session past the 4 MiB window pages back to byte zero", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700, "p".repeat(8500));
+	assert(fs.statSync(file).size > 4 * 1024 * 1024, "fixture must exceed the attach window");
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert.equal(tail.records.length, 400, "attach keeps the newest 400 records");
+	assert.equal(ids(tail)[0], 300);
+	assert(tail.truncatedHead, "and reports that the rest is still on disk");
+	assert(!tail.historyLoaded);
+
+	const pages = pageToStart(tail);
+	assert(pages >= 2, "a 6 MiB fixture must take more than one page");
+	assert(!tail.truncatedHead, "the head reaches byte zero");
+	assert(tail.historyLoaded);
+	assert.equal(tail.skippedRecords, 0);
+	assertRange(ids(tail), 0, 699, "every record, once, in order");
+
+	// The head stops being truncated, so the pager stops offering pages.
+	assert.equal(tail.loadOlderPage(), false, "there is nothing before the first byte");
+});
+
+// 2 ── Records dropped by the 400-record cap sit INSIDE the bytes the attach
+// already read. Paging from where the read began would hand them back a second
+// time; paging from where the retained records begin reaches them exactly once.
+await scenario("records trimmed by the 400-record cap are reachable, once", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 450, "c".repeat(5000));
+	assert(fs.statSync(file).size < 4 * 1024 * 1024, "fixture must fit inside the attach window");
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert.equal(tail.records.length, 400);
+	assert.equal(ids(tail)[0], 50, "the cap, not the byte window, is what trimmed these");
+	assert(tail.truncatedHead, "a trim is history too, and the head has to say so");
+
+	assert(tail.loadOlderPage());
+	assertRange(ids(tail), 0, 449, "the trimmed 50 come back, and nothing arrives twice");
+	assert(!tail.truncatedHead);
+});
+
+// 3 ── A file another process writes, consumed forward: a malformed line, and
+// a UTF-8 code point split across two appends.
+await scenario("hostile appends: malformed lines and a split code point", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 3);
+	const tail = new SessionTail(file);
+	tail.poll();
+	assertRange(ids(tail), 0, 2, "the fixture attaches whole");
+
+	const split = Buffer.from(`${JSON.stringify({ type: "message", message: { role: "user", content: "MESSAGE-777" }, unicode: "🦄" })}\n`);
+	// Cut inside the last code point: decoding the halves separately would
+	// produce two replacement characters and one record that never parses.
+	fs.appendFileSync(file, split.subarray(0, split.length - 2));
+	assert.equal(tail.poll(), false, "half a line is not a record");
+	fs.appendFileSync(file, split.subarray(split.length - 2));
+	assert(tail.poll(), "the completed line is");
+	assert.equal(tail.records.filter(record => String(record.message?.content) === "MESSAGE-777").length, 1, "and lands exactly once");
+
+	fs.appendFileSync(file, "{ this is not json\n");
+	assert.equal(tail.poll(), false, "a malformed line is somebody else's bug mid-write");
+	fs.appendFileSync(file, `${message(3)}\n`);
+	assert(tail.poll(), "and it does not disturb the record after it");
+	assert.equal(ids(tail).filter(id => id === 3).length, 1);
+});
+
+// 3b ── A line longer than a whole page cannot be completed by joining pages,
+// so it is stepped over — and the pane says the history has a hole in it.
+await scenario("a line longer than a page is stepped over, and counted", root => {
+	const file = path.join(root, "session.jsonl");
+	const giant = JSON.stringify({ type: "message", message: { role: "user", content: "MESSAGE-9999" }, padding: "g".repeat(1_400_000) });
+	const lines = [JSON.stringify({ type: "session-info", id: "hostile" }), message(0), giant];
+	for (let index = 1; index <= 420; index++) lines.push(message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert.equal(tail.records.length, 400);
+	pageToStart(tail);
+
+	assert.equal(tail.skippedRecords, 1, "the over-page line is stepped over, and counted");
+	assert(!ids(tail).includes(9999), "and never parsed");
+	assert(ids(tail).includes(0), "the record before it survives it");
+	assertRange(ids(tail).slice(1), 1, 420, "and so does every record after it");
+
+	// A hole in the history has to read as a hole, wherever the pane names the
+	// omission — the alternative is history that looks complete and is not.
+	assert(!tail.truncatedHead, "the pages step over the giant line and carry on to byte zero");
+	// Tall enough that the walk reaches the oldest record: the top marker is
+	// drawn at the top, and only a window that gets there sees it.
+	const text = buildChatWindow(tail, 100, renderOptions(root, 10_000)).lines.join("\n");
+	assert(text.includes("1 record too large to show"), "and the hole they left is named");
+	assert(text.includes("y copies the path"), "with the one place the whole record can still be read");
+	assert(!text.includes("earlier conversation omitted"), "but nothing is omitted above: that part is complete");
+});
+
+// 4 ── The pane goes back a bounded distance and then says so. Tiny records put
+// thousands in one page, so the record ceiling is what binds here.
+await scenario("paging stops at the record ceiling and hands off to pi", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 12_000);
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	const pages = pageToStart(tail);
+	assert(tail.historyCapped, "12000 tiny records is past what the pane will hold");
+	assert(tail.truncatedHead, "and it still knows there is more above");
+	assert(tail.records.length <= 400 + 1600, "the resident set stays inside its ceiling");
+	assert.equal(tail.loadOlderPage(), false, "a capped pager does no more reads");
+	assert(pages <= 8, "the page budget is a budget");
+
+	// Contiguity holds for what IS loaded: the cap trims a page's oldest
+	// records, it does not sample them.
+	const loaded = ids(tail);
+	assertRange(loaded, loaded[0]!, loaded.at(-1)!, "loaded history is one unbroken run");
+
+	const text = buildChatWindow(tail, 120, renderOptions(root, 100_000)).lines.join("\n");
+	assert(text.includes("earlier conversation omitted"), "the omission is named");
+	assert(text.includes("y copies the path"), "and at the ceiling the pane says where to read the rest");
+	assert(!text.includes("scroll up for more"), "which is not the same thing as offering another page");
+});
+
+// 5 ── Reaching the tail hands the pages back, by either route.
+await scenario("returning to the tail releases history — by G and by scrolling", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700, "p".repeat(8500));
+	const hub = hubFor(file, root, "release");
+	try {
+		assert(hub.render(120).join("\n").includes("MESSAGE-699"), "the pane opens on the tail");
+
+		// Up until history loads.
+		let loaded = false;
+		for (let step = 0; step < 200 && !loaded; step++) {
+			hub.handleInput("u");
+			loaded = hub.render(120).join("\n").includes("MESSAGE-100");
+		}
+		assert(loaded, "ordinary upward motion reaches records the attach window did not hold");
+		assert(hub.render(120).join("\n").includes("tail paused"), "and says the forward cursor is parked while it does");
+
+		hub.handleInput("G");
+		let frame = hub.render(120).join("\n");
+		assert(frame.includes("MESSAGE-699"), "G returns to the tail");
+		assert(!frame.includes("tail paused"), "with the cursor running again");
+		assert(!frame.includes("MESSAGE-100"), "and the pages given back");
+
+		// The same by scrolling: up into history, then down to the bottom.
+		for (let step = 0; step < 200; step++) {
+			hub.handleInput("u");
+			if (hub.render(120).join("\n").includes("MESSAGE-100")) break;
+		}
+		assert(hub.render(120).join("\n").includes("tail paused"));
+		for (let step = 0; step < 400; step++) {
+			hub.handleInput("d");
+			frame = hub.render(120).join("\n");
+			if (!frame.includes("tail paused")) break;
+		}
+		assert(!frame.includes("tail paused"), "scrolling back to the bottom releases what G releases");
+		assert(frame.includes("MESSAGE-699"), "and lands on the tail");
+		await Promise.resolve();
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 6 ── A live child while the reader is in history: the pages do not move under
+// them, and the search they ran still works.
+await scenario("a live child cannot move the reader's history or wipe their search", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700, "p".repeat(8500));
+	const hub = hubFor(file, root, "live-history", "running");
+	try {
+		hub.render(120);
+		for (let step = 0; step < 200; step++) {
+			hub.handleInput("u");
+			if (hub.render(120).join("\n").includes("MESSAGE-100")) break;
+		}
+		assert(renderedIds(hub.render(120).join("\n"))[0]! < 300, "the reader is inside loaded history");
+
+		hub.handleInput("/");
+		hub.handleInput("MESSAGE-10");
+		hub.handleInput("\r");
+		const matchesBefore = (hub as unknown as { searchMatches: object[] }).searchMatches.length;
+		assert(matchesBefore > 0, "the search found something");
+		// Captured after the jump: the search is itself a motion.
+		const before = renderedIds(hub.render(120).join("\n"));
+		assert(before.length > 0 && before[0]! < 300, "and it landed in history, not at the tail");
+
+		// The child keeps writing — enough to have trimmed the front twice over.
+		fs.appendFileSync(file, `${Array.from({ length: 60 }, (_, index) => message(700 + index)).join("\n")}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+
+		assert.deepEqual(renderedIds(hub.render(120).join("\n")), before, "the reader's position is exactly where they left it");
+		assert.equal((hub as unknown as { searchMatches: object[] }).searchMatches.length, matchesBefore, "and their matches are all still theirs");
+		assert.doesNotThrow(() => hub.handleInput("n"));
+		assert(hub.render(120).join("\n").includes("MESSAGE-10"), "n still jumps");
+
+		hub.handleInput("G");
+		assert(hub.render(120).join("\n").includes("MESSAGE-759"), "and the tail caught up with everything written meanwhile");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 7 ── The file is replaced while the reader is in history: two transcripts are
+// never spliced into one, and the pane shows the file that exists now.
+await scenario("a rewrite under loaded history reattaches instead of splicing", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 450, "c".repeat(5000));
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert(tail.loadOlderPage());
+	assert(tail.historyLoaded);
+	assertRange(ids(tail), 0, 449, "history is loaded");
+
+	// Same path, same size class, different conversation.
+	const lines = [JSON.stringify({ type: "session-info", id: "replacement" })];
+	for (let index = 5000; index < 5450; index++) lines.push(message(index, "c".repeat(5000)));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	assert(tail.poll(), "the replacement is a reset, and a reset is a change");
+	assert(!tail.historyLoaded, "the pages belonged to a file that no longer exists");
+	assert(tail.records.every(record => recordId(record) >= 5000), "and none of its records are still resident");
+	assert.equal(ids(tail).length, 400);
+
+	// A page after the reset reads the new file, not the old offsets.
+	assert(tail.loadOlderPage());
+	assertRange(ids(tail), 5000, 5449, "the replacement pages back on its own bytes");
+});
+
+// 8 ── g steps: to the oldest loaded record, then one page per press.
+await scenario("g lands on the oldest loaded record, then takes a page at a time", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700, "p".repeat(8500));
+	const hub = hubFor(file, root, "g-steps");
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		const first = renderedIds(hub.render(120).join("\n"));
+		assert(first.includes(300), "the first g reaches the oldest record the attach window held");
+		assert(hub.render(120).join("\n").includes("scroll up for more"), "and offers the rest");
+
+		hub.handleInput("g");
+		const second = renderedIds(hub.render(120).join("\n"));
+		assert(second[0]! < 300, "the second g takes a page and lands on its oldest record");
+
+		let presses = 2;
+		while (presses < 20 && !hub.render(120).join("\n").includes("MESSAGE-0 ")) {
+			const frame = hub.render(120).join("\n");
+			if (renderedIds(frame).includes(0)) break;
+			hub.handleInput("g");
+			presses++;
+		}
+		const frame = hub.render(120).join("\n");
+		assert(renderedIds(frame).includes(0), `g reaches the true start (${presses} presses)`);
+		assert(!frame.includes("earlier conversation omitted"), "and stops claiming there is more above");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 9 ── The regression this design exists to prevent: a reader who visited
+// history and came back must keep following, for as long as the child writes.
+await scenario("following survives a visit to history, for good", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 500);
+	const hub = hubFor(file, root, "follow", "running");
+	try {
+		hub.render(120);
+		for (let step = 0; step < 200; step++) {
+			hub.handleInput("u");
+			if (hub.render(120).join("\n").includes("MESSAGE-0")) break;
+		}
+		hub.handleInput("G");
+		assert(hub.render(120).join("\n").includes("MESSAGE-499"), "back at the tail");
+
+		// Well past every resident bound in the reader, in batches, the way a
+		// child actually writes.
+		let next = 500;
+		for (let batch = 0; batch < 4; batch++) {
+			const size = 600;
+			fs.appendFileSync(file, `${Array.from({ length: size }, (_, index) => message(next + index)).join("\n")}\n`);
+			next += size;
+			await sleep(TAIL_POLL_MS + 150);
+			const newest = next - 1;
+			assert(
+				hub.render(120).join("\n").includes(`MESSAGE-${newest}`),
+				`the pane is still following at ${next} records (newest MESSAGE-${newest})`,
+			);
+		}
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 10 ── Prepending older records can change which result a call id resolves to.
+// The cached render of the calling group has to notice.
+await scenario("a paged-in result replaces the render that used a later one", root => {
+	const file = path.join(root, "session.jsonl");
+	const assistant = JSON.stringify({
+		type: "message",
+		message: { role: "assistant", content: [{ type: "text", text: "the call" }, { type: "toolCall", id: "duplicate", name: "echo", arguments: {} }] },
+	});
+	const earlier = JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "duplicate", content: [{ type: "text", text: "EARLIER-RESULT" }] } });
+	const later = JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "duplicate", content: [{ type: "text", text: "LATER-RESULT" }] } });
+	const lines = [JSON.stringify({ type: "session-info", id: "results" }), earlier, assistant, later];
+	for (let index = 0; index < 398; index++) lines.push(message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	const options = renderOptions(root, 10_000);
+	assert(buildChatWindow(tail, 100, options).lines.join("\n").includes("LATER-RESULT"), "only the later result is resident");
+
+	assert(tail.loadOlderPage());
+	const after = buildChatWindow(tail, 100, options).lines.join("\n");
+	assert(after.includes("EARLIER-RESULT"), "the paged-in result is the one that pairs now");
+	assert(!after.includes("LATER-RESULT"), "and the cached lines drawn from the other one are gone");
+});
+
+fs.rmSync(SANDBOX, { recursive: true, force: true });
+console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

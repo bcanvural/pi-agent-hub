@@ -276,6 +276,12 @@ actual want: observe, type, return.
   Collapsed/expanded via `setExpanded`; never `markExecutionStarted()` (the
   component would time its own replay and print `Took 0.0s` over the recorded
   duration — verified against pi 0.84.1); durations rendered from the records.
+  Attachment is the newest 4 MiB / 400 records; upward motion past that reads
+  one 1 MiB page per keypress (never from `render`), bounded at 8 pages /
+  1600 records, and every page is handed back when the reader returns to the
+  tail. While pages are held the forward cursor is parked, so the resident set
+  cannot grow behind the reader and nothing is ever evicted under them. See
+  [IV-0003](docs/IV-0003-session-history-paging.md).
 - **Composer**: a single input row. Enter writes a steer request; the row shows
   its lifecycle from the ack file (`queued n/20` → `delivered` → failed), plus
   `i` interrupt / `D` stop through the same inbox.
