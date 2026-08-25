@@ -48,6 +48,18 @@ interface SessionRecord {
 	} & Record<string, unknown>;
 }
 
+/** Closing can fail — EIO on a network filesystem, EBADF on a descriptor the
+ * platform already reclaimed — and a throw from a `finally` replaces whatever
+ * the block was returning. Every read here is inside pi's own event loop, where
+ * an escaping exception reaches the uncaught handler and exits the session. */
+function closeQuietly(fd: number): void {
+	try {
+		fs.closeSync(fd);
+	} catch {
+		// The descriptor is the OS's problem now; the reader has its bytes.
+	}
+}
+
 /** One JSONL line, or nothing. Sessions interleave message records with
  * bookkeeping (model_change, session_info, …); the pane shows conversation. */
 function messageRecord(line: Buffer): SessionRecord | undefined {
@@ -93,6 +105,9 @@ export class SessionTail {
 	 * buffer whose size is chosen by another process, and a line that large is
 	 * machine output the pane caps at render anyway. */
 	private skippingOversized = false;
+	/** Set when the forward reader gave up on a line longer than the window the
+	 * pane opens on. Its remaining bytes are discarded up to the next newline. */
+	private forwardSkipping = false;
 	/** How many lines the backward pages stepped over because no line began
 	 * inside a whole page. History with a hole in it must not read as history
 	 * without one, and a count is the only honest thing to say about a line that
@@ -168,7 +183,7 @@ export class SessionTail {
 		} catch {
 			return true;
 		} finally {
-			fs.closeSync(fd);
+			closeQuietly(fd);
 		}
 	}
 
@@ -201,6 +216,7 @@ export class SessionTail {
 			this.skippingOversized = false;
 			this.oversizedSkipped = 0;
 			this.leftover = Buffer.alloc(0);
+			this.forwardSkipping = false;
 			const midFile = stat.size > MAX_TAIL_BYTES;
 			this.offset = midFile ? stat.size - MAX_TAIL_BYTES : 0;
 			this.headOffset = this.offset;
@@ -224,7 +240,6 @@ export class SessionTail {
 		if (stat.size === this.offset) return reset;
 
 		const chunkStart = this.offset;
-		const dataStart = chunkStart - this.leftover.length;
 		let fd: number;
 		try {
 			fd = fs.openSync(this.filePath, "r");
@@ -250,7 +265,7 @@ export class SessionTail {
 		} catch {
 			return reset;
 		} finally {
-			fs.closeSync(fd);
+			closeQuietly(fd);
 		}
 		if (chunk.length === 0) return reset;
 		// Carried forward, not taken from this chunk alone: a writer flushing a
@@ -264,10 +279,33 @@ export class SessionTail {
 			? Buffer.from(chunk.subarray(-ANCHOR_BYTES))
 			: Buffer.from(Buffer.concat([this.anchor, chunk]).subarray(-ANCHOR_BYTES));
 
-		const data = this.leftover.length > 0 ? Buffer.concat([this.leftover, chunk]) : chunk;
+		// Bytes belonging to a line already given up on are dropped, not parsed.
+		let body = chunk;
+		let bodyStart = chunkStart;
+		if (this.forwardSkipping) {
+			const newline = body.indexOf(0x0a);
+			if (newline === -1) return reset;
+			this.forwardSkipping = false;
+			bodyStart = chunkStart + newline + 1;
+			body = body.subarray(newline + 1);
+		}
+		const data = this.leftover.length > 0 ? Buffer.concat([this.leftover, body]) : body;
+		const dataStart = bodyStart - this.leftover.length;
 		const lastNewline = data.lastIndexOf(0x0a);
 		if (lastNewline === -1) {
-			this.leftover = data === chunk ? Buffer.from(data) : data;
+			if (data.length > MAX_TAIL_BYTES) {
+				// A line longer than the window the pane opens on cannot be
+				// shown by it whatever happens next, and holding it means a
+				// buffer whose size is chosen by another process — one that may
+				// never write the newline that would end it. Give it up the way
+				// a backward page gives up on a line it cannot finish, and say
+				// so in the same place.
+				this.leftover = Buffer.alloc(0);
+				this.forwardSkipping = true;
+				this.oversizedSkipped++;
+				return reset;
+			}
+			this.leftover = data === body ? Buffer.from(data) : data;
 			return reset;
 		}
 		// Copied for the same reason as the anchor: a view would pin the whole
@@ -359,7 +397,7 @@ export class SessionTail {
 		} catch {
 			return false;
 		} finally {
-			fs.closeSync(fd);
+			closeQuietly(fd);
 		}
 		this.historyPages++;
 

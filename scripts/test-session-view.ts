@@ -665,5 +665,33 @@ await scenario("a keypress after a resize acts on the records that exist", async
 	}
 });
 
+// 17 ── The forward counterpart of the page ceiling. A writer that never emits
+// a newline hands the reader a line whose length it alone chooses; holding it
+// is a buffer another process sizes, inside pi's own heap. A line longer than
+// the window the pane opens on cannot be shown by it whatever happens next, so
+// it is given up on and counted — and the reader has to come back afterwards.
+await scenario("a forward line the pane could never show is given up, and recovered from", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 1);
+	const tail = new SessionTail(file);
+	tail.poll();
+	assertRange(ids(tail), 0, 0, "one record to start");
+
+	for (let megabyte = 0; megabyte < 6; megabyte++) {
+		fs.appendFileSync(file, "x".repeat(1024 * 1024));
+		tail.poll();
+		assert(
+			(tail as unknown as { leftover: Buffer }).leftover.length <= 4 * 1024 * 1024,
+			"the buffered line never exceeds the window the pane opens on",
+		);
+	}
+	assert.equal(tail.skippedEntries, 1, "and giving it up is admitted, not silent");
+
+	// The writer finally ends the line and carries on.
+	fs.appendFileSync(file, `\n${message(1)}\n`);
+	assert(tail.poll(), "the record after it is parsed");
+	assertRange(ids(tail), 0, 1, "and the reader is whole again");
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
