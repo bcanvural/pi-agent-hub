@@ -1,7 +1,7 @@
 # IV-0003 — Session History Paging
 
-**Status:** implemented; awaiting review rounds  
-**Review status:** design: reviewed against PR #1 (see Evidence); implementation: 3-pass gauntlet pending  
+**Status:** implemented; gauntlet complete  
+**Review status:** design: reviewed against PR #1 (see Evidence); implementation: 3-pass adversarial gauntlet run (`deepseek-v4-flash` max → `gemini-3.7-flash` high → `gpt-5.6-sol` high), two rounds of discussion with each of the first two. Seven defects found and fixed; one finding refuted with evidence; one limitation accepted and documented; one pre-existing defect referred out (see Gauntlet).  
 **Root:** this document  
 **Scope:** the chat pane's reach into a child's session file before the retained tail
 
@@ -343,6 +343,52 @@ against `16ff408`.
 | paused at the oldest loaded record | marker present, `K` loads the next page | no marker, `K` loaded nothing |
 | heap after paging a 3 MiB session | +6 MB, returned on `G` (2000 → 400 records) | +60 MB, still held after `G` |
 
+## Gauntlet
+
+Three passes, each in its own worktree, read-only, driving the hub headlessly
+against synthetic fixtures. What each round cost is recorded because the
+pattern is the point: every round found something in an area the round before
+it had declared sound.
+
+**Round 1 (`deepseek-v4-flash`, max).** Render's clamp set `follow = true`
+without releasing, so a live child's transcript could freeze with the row
+still saying running — the PR #1 failure this initiative was written to
+prevent, reached through a door nobody had counted as a door. I had found the
+same state independently from a pathological fixture; the reviewer's was a
+session a real child writes (one enormous tool result pushes the attach window
+inside a single record), which is why its fixture became the regression test.
+Also: the skipped-line count claimed "records" for lines it never parsed.
+
+Its third finding — that the forward owner index resolves a different owner
+than the reverse scan it replaced — is **wrong**, and the rebuttal went
+unanswered. The lookup happens as the loop reaches the result, when the map
+holds the last owner at an index at or before it; records after the result are
+not yet visited. A duplicate-id fixture built for the question passes.
+
+**Round 2 (`gemini-3.7-flash`, high).** Render releases without reading, on
+purpose, so a later `G` found nothing to release, skipped its poll, and drew a
+frame from before the child's last words. Reported as a permanent freeze; it
+is not — the timer heals it in half a second — but a reader who presses `G`
+and sees no change does not know that. Its second round found the same seam at
+two more doors: `g` and search acted on records a generation behind, so the
+pane snapped forward with no keypress behind it. Both are one resync in
+`handleInput`, which is where a key added later cannot forget it.
+
+**Round 3 (`gpt-5.6-sol`, high).** The forward counterpart of a bound this
+change had only put on the backward side: a writer that never emits a newline
+grows the reader's buffer without limit (six megabyte appends, all six held).
+And `fs.closeSync` in a `finally` replaces the return value, so a close that
+fails — EIO on a network filesystem — escapes into pi's uncaught handler.
+
+Round 3's third finding is real, reproduced, and **not fixed here**: message
+content from a child's session reaches the terminal unfiltered, so `ESC[2J` in
+a model-written message clears the user's screen (invariant 3). It is not
+introduced by paging — `main` renders identically — and the fix touches how
+every record renders rather than anything in this change. `sanitizeLine` as it
+stands strips newlines, so the naive application destroys markdown; the fix
+needs per-line treatment of message text before the components see it, and its
+own review. Referred out rather than folded in at the end of a review round.
+
 ## Revision notes
 
 - Created from the review of PR #1.
@@ -356,4 +402,8 @@ against `16ff408`.
   made paging safe without the generation counter this document had ruled out
   but not replaced. Records too large to page are counted and named — the
   first draft skipped them silently.
-- Still open: the 3-pass adversarial gauntlet.
+- Gauntlet run; see above. Seven defects fixed across three rounds, the
+  harness grew from 11 scenarios to 17, and every fix carries the fixture that
+  found it.
+- Still open: the unsanitized-message-content defect round 3 surfaced, which
+  belongs to the rendering path rather than to this initiative.
