@@ -606,6 +606,30 @@ await scenario("a record straddling the attach boundary is admitted, not swallow
 	const text = buildChatWindow(tail, 100, renderOptions(root, 10_000)).lines.join("\n");
 	assert(text.includes("1 entry could not be read"), "and the pane says the history it shows has a hole");
 	assert(!text.includes("earlier conversation omitted"), "while being honest that nothing is above it");
+
+	// One entry, however many pages its written prefix spans — and none at all
+	// while it is still reachable, which it is whenever the file fits inside the
+	// attach window and the forward buffer is still holding the line.
+	const straddler = (name: string, prefixBytes: number, expected: number): void => {
+		const probe = path.join(root, `${name}.jsonl`);
+		const out = fs.openSync(probe, "w");
+		try {
+			fs.writeSync(out, `${JSON.stringify({ type: "session-info", id: name })}\n`);
+			for (let index = 0; index < 20; index++) fs.writeSync(out, `${message(index)}\n`);
+			fs.writeSync(out, `{"type":"message","message":{"role":"user","content":"MESSAGE-9999"},"padding":"${"X".repeat(prefixBytes)}`);
+		} finally {
+			fs.closeSync(out);
+		}
+		const probed = new SessionTail(probe);
+		probed.poll();
+		pageToStart(probed, 40);
+		assert.equal(probed.skippedEntries, expected, `${name}: expected ${expected} unreadable entries`);
+		assertRange(ids(probed), 0, 19, `${name}: every complete record survives it`);
+		fs.rmSync(probe, { force: true });
+	};
+	straddler("still-in-the-forward-buffer", 600_000, 0);
+	straddler("prefix-spanning-one-page", 4_600_000, 1);
+	straddler("prefix-spanning-five-pages", 9_000_000, 1);
 });
 
 fs.rmSync(SANDBOX, { recursive: true, force: true });

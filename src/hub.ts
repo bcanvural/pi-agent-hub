@@ -1712,7 +1712,9 @@ export class AgentHubComponent {
 		// scroll-time transient: held past the moment the reader stops needing
 		// it, it becomes a cache, which needs eviction, which is how a live
 		// conversation silently stops.
-		if (next === 0) this.returnToTail();
+		// On the transition only: the resync above already covers a stale cursor,
+		// and a reader holding `d` at the bottom should not re-stat per repeat.
+		if (next === 0 && this.chatScroll !== 0) this.returnToTail();
 		this.chatScroll = next;
 		this.follow = next === 0;
 		this.chatMemo = undefined;
@@ -1730,7 +1732,13 @@ export class AgentHubComponent {
 		const tail = this.tail;
 		if (!tail) return;
 		tail.releaseHistory();
-		if (tail.needsReattach) tail.poll();
+		// Polled unconditionally, not only when releasing did something: "at the
+		// tail" means the tail as it is now, and the cursor can be behind for
+		// reasons that have nothing to do with pages. A poll that hit its read
+		// ceiling leaves a remainder for the next one; parking leaves all of it.
+		// This runs on deliberate returns only, and costs one stat plus a
+		// 64-byte anchor read when there is nothing new.
+		tail.poll();
 	}
 
 	/** Whether the last frame showed everything resident and the reader is
