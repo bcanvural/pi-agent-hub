@@ -1349,34 +1349,40 @@ export class AgentHubComponent {
 		if (!this.tail || !query) return;
 		const needle = query.toLowerCase();
 		const records = this.tail.records as object[];
-		for (let index = 0; index < records.length; index++) {
-			const record = records[index]!;
+		// Call ids are indexed on the way past them, so a matching result finds
+		// its group by lookup. The reverse scan this replaces ran once per
+		// matching result, and the results are exactly what a search matches in
+		// bulk — one common word across a tool-heavy child walked the retained
+		// records once for every hit. Later ids overwrite earlier ones, which
+		// is what the reverse scan found: the nearest owner before the result.
+		const ownerByCallId = new Map<string, object>();
+		// A Set keeps first-seen order, which is the order the pushes produced.
+		const matched = new Set<object>();
+		for (const record of records) {
+			const message = (record as { message?: { role?: string; toolCallId?: string; content?: unknown } }).message;
+			if (Array.isArray(message?.content)) {
+				for (const block of message.content) {
+					if (typeof block !== "object" || block === null) continue;
+					const call = block as { type?: string; id?: string };
+					if (call.type === "toolCall" && typeof call.id === "string") ownerByCallId.set(call.id, record);
+				}
+			}
 			if (!recordPlainText(record).toLowerCase().includes(needle)) continue;
-			const message = (record as { message?: { role?: string; toolCallId?: string } }).message;
 			if (message?.role === "toolResult") {
 				// A result renders inside the assistant group that called it, so
 				// that group is the jump target.
-				const owner = this.ownerOfResult(records, index, message.toolCallId);
-				if (owner && !this.searchMatches.includes(owner)) this.searchMatches.push(owner);
-			} else if (!this.searchMatches.includes(record)) {
-				this.searchMatches.push(record);
+				const owner = typeof message.toolCallId === "string" ? ownerByCallId.get(message.toolCallId) : undefined;
+				if (owner) matched.add(owner);
+			} else {
+				matched.add(record);
 			}
 		}
+		this.searchMatches = [...matched];
 		if (this.searchMatches.length === 0) {
 			this.setNotice(`no match for "${query}"`, "info");
 			return;
 		}
 		this.jumpToMatch(this.searchMatches.length - 1);
-	}
-
-	private ownerOfResult(records: object[], resultIndex: number, toolCallId: string | undefined): object | undefined {
-		if (typeof toolCallId !== "string") return undefined;
-		for (let index = resultIndex; index >= 0; index--) {
-			const content = (records[index] as { message?: { role?: string; content?: unknown } }).message?.content;
-			if (!Array.isArray(content)) continue;
-			if (content.some(block => typeof block === "object" && block !== null && (block as { id?: string }).id === toolCallId)) return records[index];
-		}
-		return undefined;
 	}
 
 	private jumpToMatch(cursor: number): void {
