@@ -632,5 +632,38 @@ await scenario("a record straddling the attach boundary is admitted, not swallow
 	straddler("prefix-spanning-five-pages", 9_000_000, 1);
 });
 
+// 16 ── Render hands the pages back without reading, so between a resize and
+// the next poll the records are a generation behind. Every key acts on the file
+// as it is: acting on the stale set puts a reader somewhere the next tick takes
+// away, and asks the tail to page from an attachment it will refuse.
+await scenario("a keypress after a resize acts on the records that exist", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700);
+	const hub = hubFor(file, root, "stale-keys");
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		hub.render(120);
+		hub.handleInput("g");
+		const deep = renderedIds(hub.render(120).join("\n"));
+		assert(deep.length > 0 && Math.min(...deep) < 300, "the reader is inside paged history");
+
+		hub.render(100);   // a width change releases, deliberately without reading
+
+		hub.handleInput("g");
+		const immediate = renderedIds(hub.render(100).join("\n"));
+		await sleep(TAIL_POLL_MS + 150);
+		const settled = renderedIds(hub.render(100).join("\n"));
+		assert(immediate.length > 0 && settled.length > 0, "both frames drew conversation");
+		assert.equal(
+			Math.min(...immediate),
+			Math.min(...settled),
+			"g lands where it will still be a tick later, rather than on records the reattach removes",
+		);
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

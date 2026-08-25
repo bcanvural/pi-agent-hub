@@ -1425,6 +1425,16 @@ export class AgentHubComponent {
 	// ── input ───────────────────────────────────────────────────────────────
 
 	handleInput(data: string): void {
+		// Whatever the reader does, they do it to the file as it is. Render
+		// hands the pages back without reading — a resize drag must not pay a
+		// reattach per column — which leaves the records a generation behind
+		// until the next poll. Acting on them shows history that is about to
+		// vanish underneath the reader: `g` lands on an oldest record the next
+		// tick removes, a search matches a record that then disappears, and a
+		// page request is refused outright because the attachment is stale.
+		// One resync here rather than one per key, so a key added later cannot
+		// be the one that forgot.
+		if (this.tail?.needsReattach) this.tail.poll();
 		if (this.mode === "compose" || this.mode === "search") return this.handleEditingInput(data);
 		if (this.mode === "confirmStop") {
 			this.mode = "nav";
@@ -1695,11 +1705,6 @@ export class AgentHubComponent {
 	 * tail", so a reader scrolled back through a growing conversation was
 	 * yanked to the bottom every time the child spoke. */
 	private scrollChat(delta: number): void {
-		// Resync before deciding anything: a resize may have released the pages
-		// without reading, and paging further back from records that are a
-		// generation behind is refused by the tail and would cost the reader a
-		// keypress that did nothing.
-		if (this.tail?.needsReattach) this.tail.poll();
 		// Upward motion that has nowhere left to go takes one page, then moves
 		// into it. One page per keypress: held keys page smoothly, and no
 		// single press reads a session on the loop serving the user's own
