@@ -142,10 +142,11 @@ export class SessionTail {
 		return this.truncatedHead && (this.historyPages >= MAX_HISTORY_PAGES || this.historyRecords >= MAX_HISTORY_RECORDS);
 	}
 
-	/** Lines the backward pages stepped over without parsing. Non-zero means the
-	 * loaded history may have a hole in it — may, because an unparsed line could
-	 * equally have been bookkeeping the pane never shows. The pane says so where
-	 * it says how much of the conversation is above. */
+	/** Lines the backward pages could not parse: longer than a page, or running
+	 * past the head into bytes no page covers. Non-zero means the loaded history
+	 * may have a hole in it — may, because an unparsed line could equally have
+	 * been bookkeeping the pane never shows. The pane says so where it says how
+	 * much of the conversation is above. */
 	get skippedEntries(): number {
 		return this.oversizedSkipped;
 	}
@@ -409,6 +410,16 @@ export class SessionTail {
 				olderOffsets.push(start + lineStart);
 			}
 			lineStart = newline + 1;
+		}
+		if (lineStart < page.length) {
+			// The page stopped short of its own end, so its last line runs past
+			// `headOffset` and no page can complete it. That happens when the
+			// head is mid-line: the attach window landed inside a record still
+			// being written, and the forward reader skips that record as its
+			// seam. Dropped by both directions, it would leave a hole that
+			// nothing announces — and at byte zero the head would go on to
+			// report the conversation complete.
+			this.oversizedSkipped++;
 		}
 
 		let nextHead = start + scanFrom;
@@ -862,7 +873,9 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		// "entry", not "record": the pager stepped over these without parsing
 		// them, so it does not know whether they were conversation or the
 		// bookkeeping the pane never shows. Claiming a lost message is a guess.
-		if (tail.skippedEntries > 0) parts.push(`${tail.skippedEntries} entr${tail.skippedEntries === 1 ? "y" : "ies"} too large to show`);
+		// "could not be read" covers both ways it happens — longer than a page,
+		// or cut off by the head — because the reader's move is the same.
+		if (tail.skippedEntries > 0) parts.push(`${tail.skippedEntries} entr${tail.skippedEntries === 1 ? "y" : "ies"} could not be read`);
 		if (parts.length > 0) {
 			parts.push(tail.truncatedHead && !tail.historyCapped ? "scroll up for more" : "y copies the path to read it in pi");
 			all.unshift(options.dim(`↑ ${parts.join(" · ")}`));

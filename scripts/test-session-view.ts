@@ -208,7 +208,7 @@ await scenario("a line longer than a page is stepped over, and counted", root =>
 	const text = buildChatWindow(tail, 100, renderOptions(root, 10_000)).lines.join("\n");
 	// "entry", not "record": the pager never parsed this line, so it cannot
 	// claim the reader lost conversation rather than bookkeeping.
-	assert(text.includes("1 entry too large to show"), "and the hole they left is named");
+	assert(text.includes("1 entry could not be read"), "and the hole they left is named");
 	assert(text.includes("y copies the path"), "with the one place the whole thing can still be read");
 	assert(!text.includes("earlier conversation omitted"), "but nothing is omitted above: that part is complete");
 });
@@ -573,6 +573,39 @@ await scenario("a resize releases without reading, and G still means now", async
 	} finally {
 		hub.dispose();
 	}
+});
+
+// 15 ── A record still being written, long enough that the attach window lands
+// inside it. The forward reader skips it as its seam; a backward page cannot
+// complete it, because its remaining bytes are past the head. Dropped by both
+// directions, it is the one hole that could reach byte zero and let the pane
+// report a conversation complete that is not.
+await scenario("a record straddling the attach boundary is admitted, not swallowed", root => {
+	const file = path.join(root, "session.jsonl");
+	const handle = fs.openSync(file, "w");
+	try {
+		fs.writeSync(handle, `${JSON.stringify({ type: "session-info", id: "in-flight" })}\n`);
+		for (let index = 0; index < 10; index++) fs.writeSync(handle, `${message(index)}\n`);
+		// No trailing newline: this record is still being written.
+		fs.writeSync(handle, `{"type":"message","message":{"role":"user","content":"MESSAGE-9999"},"padding":"${"X".repeat(4_600_000)}`);
+	} finally {
+		fs.closeSync(handle);
+	}
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert.equal(tail.records.length, 0, "the attach window is entirely inside the unfinished record");
+	assert(tail.truncatedHead, "so everything real is above the head");
+
+	assert(tail.loadOlderPage());
+	assertRange(ids(tail), 0, 9, "the ten complete records before it come back");
+	assert(!ids(tail).includes(9999), "the unfinished one cannot be parsed from any page");
+	assert.equal(tail.skippedEntries, 1, "so it is counted rather than dropped in silence");
+	assert(!tail.truncatedHead, "the head reaches byte zero");
+
+	const text = buildChatWindow(tail, 100, renderOptions(root, 10_000)).lines.join("\n");
+	assert(text.includes("1 entry could not be read"), "and the pane says the history it shows has a hole");
+	assert(!text.includes("earlier conversation omitted"), "while being honest that nothing is above it");
 });
 
 fs.rmSync(SANDBOX, { recursive: true, force: true });

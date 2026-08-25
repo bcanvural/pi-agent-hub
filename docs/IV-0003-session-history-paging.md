@@ -216,7 +216,10 @@ Landed as their own commits ahead of this work, credited to #1:
 6. Search matches survive appends; only trimmed or released records are
    pruned, lazily, as today.
 7. History with a hole in it does not read as history without one: a line no
-   page could parse is counted and named where the omission is named.
+   page could parse — longer than a page, or running past the head into bytes
+   no page covers — is counted and named where the omission is named. The
+   second case is the one that could otherwise reach byte zero and report the
+   conversation complete while a record was dropped by both directions.
 8. Reads only. No new write surface (AGENTS.md invariant 4).
 
 ## Implementation locations and consumers
@@ -239,6 +242,28 @@ Landed as their own commits ahead of this work, credited to #1:
   sentence in the chat-pane bullet.
 - Consumers: `hub.ts` is the only consumer of `SessionTail`; `usage.ts` reads
   the session file with its own cursor and is unaffected.
+
+### Known limitation: a conversation that draws no rows
+
+When every resident record renders zero rows — a run of tool results whose
+calls are not resident is the only way to get there — the pane has nothing to
+scroll. The offset is therefore always zero, which is the same thing the pane
+uses to mean "at the tail", so the clamp releases the pages the reader just
+loaded and the next poll reattaches the bounded window. Paging reaches the
+start, and half a second later the marker says there is history above again.
+
+This is accepted rather than fixed. The two readings of a zero offset cannot be
+told apart without a second notion of position, and the shape where they
+diverge is the one where the pane has nothing to show either way: what is above
+renders no rows, so holding it changes nothing a reader can see. Each frame is
+honest about the records resident when it was drawn; only the sequence is odd.
+The alternative — not releasing here — is the frozen transcript in
+[the evidence table](#measured-against-the-implementation), which is a lie
+rather than an oddity.
+
+Reproduction: a session of 450 `toolResult` records with no resident calls;
+`g` six times reaches 450 records with `truncatedHead` false; one 500 ms poll
+later it is 400 records with `truncatedHead` true again.
 
 ## Non-goals
 
