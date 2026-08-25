@@ -1,0 +1,275 @@
+# IV-0003 — Session History Paging
+
+**Status:** design accepted; implementation pending  
+**Review status:** design: reviewed against PR #1 (see Evidence); implementation: 3-pass gauntlet pending  
+**Root:** this document  
+**Scope:** the chat pane's reach into a child's session file before the retained tail
+
+## Intent
+
+Let a reader scroll further back than the newest 4 MiB / 400 records of a
+child's session without turning the pane into something that holds a session
+in memory, evicts records under a reader, or grows a second scroll model.
+
+This initiative exists because PR #1 (`feat: page backward through complete
+child sessions`, by @xuedaqiang) showed the capability is wanted and showed,
+by its failure modes, which shape it must not take. It consumes
+[DC-0001](DC-0001-agentic-workspace.md) and leaves the roster work in
+[IV-0001](IV-0001-agent-hub-hierarchy.md) untouched.
+
+## User outcome
+
+A reader can:
+
+- scroll up past the retained boundary and see older conversation arrive one
+  page at a time, in the same bottom-relative pane they were already using;
+- press `g` repeatedly to walk back a page at a time;
+- see honestly where the loaded history ends: "more above, scroll up" versus
+  "not loading more here — `y` copies the path, read it in pi";
+- return to the live tail with `G` (or by scrolling down to it) and get back
+  exactly today's bounded, following pane — nothing kept, nothing frozen;
+- keep searching a live child while it speaks; matches are not wiped by the
+  child's own appends.
+
+## Context and important facts
+
+- The pane renders a window, not the session (`buildChatWindow` walks
+  newest-first and stops). Per-frame cost is therefore O(records between the
+  viewport and the tail), walked from a per-record render cache. Raising the
+  number of resident records raises the worst case of that walk and of a cold
+  search jump (`bottomOffsetOfRecord`), which main measured at ~1.3 ms/record
+  on a real session. Every cap below is chosen against that number.
+- `SessionTail` attaches to the newest 4 MiB (`MAX_TAIL_BYTES`) and keeps the
+  newest 400 message records (`MAX_RECORDS`). Records trimmed by the 400 cap
+  can sit *inside* the 4 MiB that was read; paging must be able to reach them,
+  so the tail must know the byte offset of its earliest retained record — not
+  just the byte where its initial read began.
+- A backward page ends at a known line start, so its last byte is a newline.
+  Its first line is usually partial (it began before the page). Re-reading
+  that line whole with the next page is correct and needs no carry buffer: a
+  line that is not complete within one page is at least a page long, and a
+  page-sized JSONL line is oversized by definition and skipped.
+- The session file is written by another process (AGENTS.md invariant 7). A
+  same-path rewrite is detected by inode/birthtime identity, size shrink, and
+  the 64-byte anchor before the forward offset. A same-size in-place rewrite
+  of bytes inside already-loaded history is *not* detected until the tail
+  anchor moves; that is the same class of gap main already accepts for the
+  4 MiB window and is a non-goal here.
+- `y` already copies the session path. Deep reading of a huge session belongs
+  in pi (`pi --resume` / the file itself), and the pane should say so at the
+  point where it stops paging.
+
+## Working decisions
+
+### History is a scroll-time transient, released at the tail
+
+Pages accumulate while the reader is scrolled up and are dropped the moment
+the reader returns to the live tail — by `G`, or by scrolling until the
+bottom-relative offset is 0. Release is implemented as a fresh bounded
+attach (`started = false; poll()`), the already-proven path; it costs one
+4 MiB read on a user keypress and restores every invariant of today's pane.
+
+Consequences that follow from this single rule: nothing is ever evicted
+under a reader, so there is no frozen tail and no false bottom; following a
+live child costs what it costs today; memory is bounded and does not outlive
+the scroll; no epochs are needed to reconcile hub state with the tail.
+
+### One scroll model: bottom-relative
+
+`chatScroll` stays "lines up from the newest". There is no top-anchored mode
+and no second window builder. Loading a page makes the walk go further; the
+existing render clamp (`maxScroll = atOldest ? linesKnown - viewHeight :
+chatScroll`) converts "as far as possible" into the exact offset, as today.
+
+### One page per user action, in the input handler
+
+- Scrolling up (`K`, `u`, `PgUp`) when the last built window was `atOldest`
+  and the tail still has bytes before its head loads **one** page
+  synchronously (≤ 1 MiB read + parse, ~5–15 ms) and invalidates the memo.
+  Key auto-repeat pages smoothly; render stays a function of state and never
+  performs I/O or schedules itself.
+- `g` jumps to the oldest loaded record as today; when already there, it
+  loads one page and jumps to the new oldest. Walking to byte zero is a
+  deliberate sequence of keypresses, never a render loop.
+
+### Caps, and what the marker says when they bind
+
+- `HISTORY_PAGE_BYTES = 1 MiB`
+- `MAX_HISTORY_PAGES = 8` (≈ 8 MiB of history beyond the 4 MiB tail)
+- `MAX_RESIDENT_RECORDS = 2000` (binds only for tiny-record sessions)
+
+Rationale: at ~1.3 ms/record the worst cold search jump is ~2.6 s (today
+~0.5 s) — user-invoked, warm afterwards, and the price of "going back in
+time so much". Tune both constants together; they are the only knobs.
+
+While the head is still truncated the bottom-relative marker reads
+`↑ earlier conversation omitted · scroll up for more`; once a cap binds it
+reads `↑ earlier conversation omitted · y copies the path to read it in pi`.
+Both pass through `truncateToWidth`.
+
+### No front trim while history is loaded
+
+The 400-record trim runs only when no history pages are loaded. While the
+reader is scrolled up on a live child, appends accumulate at the end (bounded
+by the child's output during that time) rather than eating loaded history
+from the front; the release at the tail restores the bound. Trimming from the
+front under a reader was the mechanism behind PR #1's wiped search matches and
+yanked position (see Evidence); evicting from the back was the mechanism
+behind its frozen tail.
+
+### `SessionTail` shape
+
+New state: `headOffset` (byte offset where the earliest retained record's
+line begins — before the first record after a mid-file attach, the byte after
+the seam newline), `recordOffsets: number[]` parallel to `records`,
+`historyPages`, `skippingOversized`. `truncatedHead` becomes a getter:
+`headOffset > 0`. No parallel byte sizes, no resident-byte accounting, no
+result-map generations, no epochs, no test hooks.
+
+`loadOlderPage(): boolean` — true when records or `headOffset` changed:
+
+1. Preconditions: started, file exists, `headOffset > 0`, not capped. Stat;
+   on identity mismatch, size below the forward offset, or a failed tail
+   anchor → `started = false; poll()` (history dropped with the reset) and
+   return true.
+2. `end = headOffset`, `start = max(0, end − PAGE)`; read `[start, end)`. A
+   short read leaves state untouched and returns false (retry on the next
+   request).
+3. If `skippingOversized`: no newline in the page → `headOffset = start`,
+   return true; else the oversized line began after the page's last newline →
+   `headOffset = start + lastNewline + 1`, clear the flag, return true (the
+   complete lines before it are read by the next page).
+4. Otherwise `firstNewline = page.indexOf('\n')`. With `start > 0`: if there
+   is no newline, or the only newline is the page's last byte, the page lies
+   inside one line ≥ 1 MiB → set `skippingOversized`, `headOffset = start`,
+   return true. Else parse complete lines in `[firstNewline + 1, end)` and
+   set `headOffset = start + firstNewline + 1` (the partial first line is
+   re-read whole next page). With `start === 0`: parse `[0, end)`;
+   `headOffset = 0`.
+5. Prepend the parsed message records and their offsets; `historyPages++`.
+   If the record cap would be exceeded, keep only the newest records of this
+   page that fit (history stays contiguous), set `headOffset` to the first
+   kept record's offset, and mark capped.
+
+`get historyCapped(): boolean` — `truncatedHead && (historyPages ≥
+MAX_HISTORY_PAGES || records.length ≥ MAX_RESIDENT_RECORDS)`.
+
+`releaseHistory(): boolean` — false when `historyPages === 0`; else
+`started = false; poll(); return true`.
+
+Forward `poll()` changes only in three places: the 400 trim also splices
+`recordOffsets` and sets `headOffset = recordOffsets[0]`; the trim is skipped
+while `historyPages > 0`; `acceptLine` records each line's start offset. The
+skipped seam line after a mid-file attach sets `headOffset` to its end.
+
+### Two standalone improvements lifted from PR #1
+
+Landed as their own commits ahead of this work, credited to #1:
+
+- cap a single forward read at `MAX_TAIL_BYTES` (`Buffer.alloc(Math.min(
+  MAX_TAIL_BYTES, size − offset))`) — a delayed timer can find a huge delta
+  and main allocates all of it at once;
+- index tool-result owners in one forward pass during search instead of a
+  reverse scan per hit.
+
+## Invariants
+
+1. Never crash the host: every `fs` call in `loadOlderPage`/`releaseHistory`
+   is behind a catch; allocations are bounded by `HISTORY_PAGE_BYTES`.
+2. Width discipline: both marker variants pass through `truncateToWidth`.
+3. Cost tracks the viewport: idle and follow-mode cost are unchanged from
+   main; the scrolled-up walk is bounded by `MAX_RESIDENT_RECORDS`; the cache
+   key stays `{width, expanded, cwd}` and pending records stay uncached.
+4. Honest labels: a truncated head always carries a marker; the marker
+   distinguishes "scroll for more" from "capped"; no state shows a false start
+   or false bottom; the live tail is never frozen.
+5. Nothing is evicted under a reader. History changes only by user request
+   (load) or on return to the tail (release) or on a detected rewrite (reset).
+6. Search matches survive appends; only trimmed or released records are
+   pruned, lazily, as today.
+7. Reads only. No new write surface (AGENTS.md invariant 4).
+
+## Implementation locations and consumers
+
+- `src/session-view.ts` — `SessionTail` (`headOffset`, `recordOffsets`,
+  `historyPages`, `skippingOversized`, `loadOlderPage`, `historyCapped`,
+  `releaseHistory`, `truncatedHead` getter); `buildChatWindow` marker text.
+- `src/hub.ts` — `scrollChat` (load on up at the boundary; release when the
+  offset reaches 0), `g` handler (load when already at the oldest), `G`
+  handler (release), width-change reset (release), nothing else.
+- `scripts/test-session-view.ts` — standalone harness (below); `package.json`
+  `test:session-view`; `tsconfig.json` includes both `scripts/*.ts` harnesses.
+- `README.md` — key table (`g`: oldest loaded, again loads a page), one
+  paragraph on paging and the caps; `AGENTS.md` — Commands (`npm run
+  test:session-view`), Layout (`session-view.ts` pages history), invariant 5
+  gains the "history is a scroll-time transient" sentence; `DESIGN.md` — one
+  sentence in the chat-pane bullet.
+- Consumers: `hub.ts` is the only consumer of `SessionTail`; `usage.ts` reads
+  the session file with its own cursor and is unaffected.
+
+## Non-goals
+
+- A top-anchored scroll mode or a second window builder.
+- Reaching byte zero from one keypress; paging driven from `render`.
+- Keeping history resident after the reader returns to the tail; any
+  residency budget beyond the caps above; eviction of newest records.
+- ctime/mtime-based rewrite detection (metadata-only changes — chmod, xattr,
+  `touch`, hard links — would reset the pane and drop the reader's place
+  against a rewrite pi's writer does not produce).
+- Head-seam anchors; per-record result generations; record epochs; test-only
+  members on production types.
+- Detecting a same-size in-place rewrite of bytes inside loaded history
+  before the tail anchor moves.
+
+## Evidence and reproduction
+
+### Why this shape and not PR #1's
+
+PR #1 (`16ff408`) was reviewed by driving `AgentHubComponent` through
+`handleInput`/`render` with synthetic JSONL fixtures in `os.tmpdir()`, with
+`npm run typecheck` and its own 21-scenario harness passing. Each finding is
+the failure mode of a design element this IV excludes:
+
+| Design element in #1 | Observed | Excluded here by |
+|---|---|---|
+| 64 MiB / 8192-record residency, newest-first eviction | after `g` then `G` on 7900 records, the child writes past 8192: pane frozen at record 8191 while the file reaches 8219, row says running, no indicator | release at the tail; no eviction |
+| `recordsEpoch` bump on every front trim, hub wipes search on epoch | live child at 450 records: `/MESSAGE-4` → 50 matches → one append → 0 matches; `n` dead | no trim while history loaded; lazy pruning kept |
+| global `resultGeneration` in the render-cache key | scrolled-back render 2.7 ms warm → 17.9 ms after one tool result; 404 ms at 5000 records | cache key unchanged |
+| `bottomOffsetOfRecord` over 8192 resident records | search jump 60 ms on the 400-record attach → 1177 ms after `g` (light records) | `MAX_RESIDENT_RECORDS = 2000` |
+| top-anchored builder without markers; index-anchored position | paused `g` shows record 128 at row 0 with no marker and `K` loads nothing; eviction leaves a false bottom at 8191 of 11999; a live trim snaps a reader from record 15 to 10 | one bottom-relative builder with markers |
+| retention | 57 MiB / 7000 records: +60 MB heap after `g`, unchanged after `G` | release at the tail |
+
+Reproduction: check out `16ff408` in a worktree, symlink `node_modules`, and
+run the scenarios above as a standalone script against `AgentHubComponent`
+with a stub `tui` (`{ terminal: { rows: 40 }, requestRender() {} }`), a stub
+theme, a synthetic `status.json` under a temp `runsRoot`, and `handleInput("f")`
+to enter project scope. Timer-driven polls need a ~650 ms wait
+(`TAIL_POLL_MS = 500`).
+
+### Harness for this implementation (`npm run test:session-view`)
+
+Standalone, synthetic fixtures only, each block cleans up in `finally`:
+
+1. >4 MiB session: attach shows the newest 400; scroll-up at the boundary
+   loads one page per keypress; repeated loads reach byte zero; ids across
+   every seam are contiguous with no duplicates.
+2. <4 MiB but >400 records: the 400-cap seam is pageable.
+3. A >1 MiB line straddling a page boundary is skipped; its neighbours
+   survive; a malformed line is skipped; a UTF-8 code point split across two
+   appends lands exactly once.
+4. Caps: paging stops at `MAX_HISTORY_PAGES` / `MAX_RESIDENT_RECORDS`;
+   `historyCapped` is true; the marker carries the `y` hint.
+5. Release: `G`, and scrolling back to offset 0, both restore
+   `records.length ≤ 400` and `historyPages === 0`.
+6. Live child while scrolled up: appends do not trim loaded pages; search
+   matches survive an append; `n` still jumps.
+7. Rewrite/replacement while scrolled up resets and drops history; the pane
+   shows the fresh tail, never a stitched transcript.
+8. `g` when already at the oldest loads a page and lands on the new oldest.
+9. Follow mode after a load-and-release cycle keeps following through
+   thousands of appends (the #1 freeze, as a regression test).
+
+## Revision notes
+
+- Created from the review of PR #1; design accepted, implementation pending
+  the model swap and the 3-pass gauntlet.
