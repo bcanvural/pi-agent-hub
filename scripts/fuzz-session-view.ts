@@ -1,0 +1,279 @@
+// Randomized invariant fuzz for the chat pane.
+//
+//   npm run fuzz:session-view            # 60 seeds x 250 steps, ~1 min
+//   npm run fuzz:session-view -- 200 500 # deeper
+//
+// The suite in `test-session-view.ts` checks the sequences someone thought of.
+// This checks the ones nobody did: it drives the real component through long
+// random runs of real keys while a synthetic child writes to the session file,
+// and asserts the pane's invariants after EVERY action. Seeds are explicit, so
+// a violation replays exactly — pass the seed as the first argument.
+//
+// It found nothing on the changeset it was written for, after 48,000 steps. It
+// did find a bug in its own model of the writer, which is the honest reason to
+// keep it: the reader was right and the fuzz was wrong, and the only way to
+// learn that was to look.
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "hub-fuzz-"));
+process.env.TMPDIR = SANDBOX;
+
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { AgentHubComponent } from "../src/hub.ts";
+import { asyncRunsRoot } from "../src/runs.ts";
+
+initTheme("dark");
+
+/** Read-only keys, weighted toward upward motion: an even walk almost never
+ * pages deep enough to reach the ceilings this exists to exercise.
+ *
+ * Deliberately absent: `i` and `D` write to a run's control inbox, `o` and `y`
+ * spawn subprocesses, and Enter in compose sends a steer. A fuzz that presses
+ * them is testing the writing paths, which is a different program. */
+const KEYS = [
+	"g", "g", "g", "g", "u", "u", "u", "K", "K", "\x1b[5~",
+	"d", "d", "J", "G", "\x1b[6~",
+	"j", "k", "x", "t", "f", "z", "n", "N", "\x1b[A", "\x1b[B", "\x1b",
+];
+const WIDTHS = [60, 80, 100, 120, 140];
+
+function seeded(seed: number): () => number {
+	let state = (seed >>> 0) || 1;
+	return () => (state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+}
+
+const message = (id: number, padding = ""): string =>
+	JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${id}` }, ...(padding ? { padding } : {}) });
+
+const toolPair = (id: number): string => [
+	JSON.stringify({ type: "message", message: { role: "assistant", content: [
+		{ type: "text", text: `## Step ${id}\n\nrunning MESSAGE-${id}` },
+		{ type: "toolCall", id: `call-${id}`, name: "bash", arguments: { command: `echo ${id}` } },
+	] } }),
+	JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `call-${id}`, content: [{ type: "text", text: `out ${id}\nline two` }] } }),
+].join("\n");
+
+interface Violation { seed: number; step: number; action: string; invariant: string; detail: string }
+
+const violations: Violation[] = [];
+/** A fuzz that never reaches the interesting states proves nothing, so it
+ * reports what it reached alongside what it found. */
+const coverage = { historyLoaded: 0, capped: 0, truncatedHead: 0, tailPaused: 0, omissionMarker: 0, unreadableEntries: 0, scrolledUp: 0, searchMatched: 0, missingFile: 0 };
+
+function run(seed: number, steps: number): void {
+	const random = seeded(seed);
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-fuzz-run-"));
+	const file = path.join(root, "session.jsonl");
+	let next = 0;
+	const lines = [JSON.stringify({ type: "session-info", id: `fuzz-${seed}` })];
+
+	// Four shapes, so the ceilings and the holes get exercised as well as the
+	// ordinary case: mixed conversation, tiny-and-many (the record ceiling
+	// binds), a line no page can complete, and records that draw no rows.
+	switch (seed % 4) {
+		case 0:
+			for (; next < 500; next++) lines.push(random() < 0.3 ? toolPair(next) : message(next, random() < 0.2 ? "p".repeat(9000) : ""));
+			break;
+		case 1:
+			for (; next < 9000; next++) lines.push(message(next));
+			break;
+		case 2:
+			for (; next < 60; next++) lines.push(message(next, random() < 0.3 ? "p".repeat(9000) : ""));
+			lines.push(JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${next++}` }, padding: "G".repeat(1_400_000) }));
+			for (let index = 0; index < 420; index++, next++) lines.push(message(next));
+			break;
+		default:
+			for (; next < 80; next++) lines.push(message(next));
+			for (let index = 0; index < 420; index++) {
+				lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `orphan-${index}`, content: [{ type: "text", text: `r${index}` }] } }));
+			}
+	}
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const agent = `fuzz-${seed}`;
+	const runDir = path.join(asyncRunsRoot(), agent);
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+		runId: agent,
+		state: "running",
+		cwd: root,
+		startedAt: Date.now(),
+		steps: [{ agent, status: "running", sessionFile: file }],
+	}));
+
+	const hub = new AgentHubComponent(
+		{ terminal: { rows: 40 }, requestRender: () => {} } as never,
+		{ fg: (_color: string, text: string) => text, bold: (text: string) => text } as never,
+		{ on: () => () => {}, emit: () => {} } as never,
+		() => {},
+		root,
+	);
+	const state = hub as unknown as {
+		chatScroll: number;
+		follow: boolean;
+		searchMatches: object[];
+		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[] };
+	};
+	const recent: string[] = [];
+	const violation = (step: number, action: string, invariant: string, detail: string): void => {
+		if (violations.length < 40) violations.push({ seed, step, action, invariant, detail: `${detail} | last actions: ${recent.join(" → ")}` });
+	};
+
+	// A writer that flushes half a line goes on to finish THAT line; it does
+	// not abandon it and start another. Modelling it the other way glues two
+	// records into one malformed line, which the reader is right to skip — and
+	// the fuzz then blames the reader for it.
+	let unfinished: string | undefined;
+	const finishLine = (): void => {
+		if (unfinished === undefined) return;
+		fs.appendFileSync(file, `${unfinished}\n`);
+		unfinished = undefined;
+		next++;
+	};
+
+	try {
+		// A synthetic run has no identity in this pi session; f widens to the
+		// project scope, where the recorded cwd matches.
+		hub.handleInput("f");
+		let width = 120;
+
+		for (let step = 0; step < steps; step++) {
+			const roll = random();
+			let action = "";
+			try {
+				if (roll >= 0.72 && roll < 0.97) finishLine();
+				if (roll < 0.62) {
+					const key = KEYS[Math.floor(random() * KEYS.length)]!;
+					action = `key ${JSON.stringify(key)}`;
+					hub.handleInput(key);
+				} else if (roll < 0.72) {
+					action = "search";
+					hub.handleInput("/");
+					hub.handleInput(`MESSAGE-${Math.floor(random() * Math.max(1, next))}`);
+					hub.handleInput(random() < 0.8 ? "\r" : "\x1b");
+				} else if (roll < 0.86) {
+					const count = 1 + Math.floor(random() * 40);
+					const batch: string[] = [];
+					for (let index = 0; index < count; index++, next++) {
+						batch.push(random() < 0.3 ? toolPair(next) : message(next, random() < 0.15 ? "p".repeat(9000) : ""));
+					}
+					fs.appendFileSync(file, `${batch.join("\n")}\n`);
+					action = `child wrote ${count}`;
+				} else if (roll < 0.88) {
+					action = "half a line flushed";
+					if (unfinished === undefined) {
+						const whole = message(next);
+						const cut = 10 + Math.floor(random() * (whole.length - 12));
+						fs.appendFileSync(file, whole.slice(0, cut));
+						unfinished = whole.slice(cut);
+					}
+				} else if (roll < 0.90) {
+					action = "child wrote one enormous record";
+					fs.appendFileSync(file, `${JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${next++}` }, padding: "H".repeat(1_300_000) })}\n`);
+				} else if (roll < 0.94) {
+					width = WIDTHS[Math.floor(random() * WIDTHS.length)]!;
+					action = `resize ${width}`;
+				} else if (roll < 0.97) {
+					action = "rewrite in place";
+					unfinished = undefined;
+					const fresh = [JSON.stringify({ type: "session-info", id: "rewritten" })];
+					const base = next + 10_000;
+					for (let index = 0; index < 300; index++) fresh.push(message(base + index));
+					next = base + 300;
+					fs.writeFileSync(file, `${fresh.join("\n")}\n`);
+				} else {
+					action = "vanish and recreate";
+					unfinished = undefined;
+					fs.rmSync(file, { force: true });
+					fs.writeFileSync(file, `${[JSON.stringify({ type: "session-info" }), message(next++)].join("\n")}\n`);
+				}
+			} catch (error) {
+				violation(step, "writer", "the fixture itself", (error as Error).message);
+				continue;
+			}
+
+			recent.push(action);
+			if (recent.length > 8) recent.shift();
+
+			let frame: string[];
+			try {
+				frame = hub.render(width);
+			} catch (error) {
+				violation(step, action, "render must never throw (invariant 1)", `${(error as Error).name}: ${(error as Error).message}`);
+				break;
+			}
+
+			const text = frame.join("\n");
+			if (state.tail?.historyLoaded) coverage.historyLoaded++;
+			if (state.tail?.historyCapped) coverage.capped++;
+			if (state.tail?.truncatedHead) coverage.truncatedHead++;
+			if ((state.tail?.skippedEntries ?? 0) > 0) coverage.unreadableEntries++;
+			if (state.chatScroll > 0) coverage.scrolledUp++;
+			if (state.searchMatches.length > 0) coverage.searchMatched++;
+			if (text.includes("tail paused")) coverage.tailPaused++;
+			if (text.includes("earlier conversation omitted")) coverage.omissionMarker++;
+			if (text.includes("no longer on disk")) coverage.missingFile++;
+
+			// The pane's own definition of following.
+			if (state.follow !== (state.chatScroll === 0)) {
+				violation(step, action, "follow === (chatScroll === 0)", `follow=${state.follow} chatScroll=${state.chatScroll}`);
+			}
+			// The parking rule. Following while pages are held means the forward
+			// cursor is stopped and the pane believes it is live: the frozen
+			// transcript three review rounds were spent on.
+			if (state.follow && state.tail?.historyLoaded) {
+				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
+			}
+			if (state.chatScroll < 0) violation(step, action, "chatScroll >= 0", `${state.chatScroll}`);
+			// pi throws on any rendered row wider than the terminal.
+			for (const line of frame) {
+				const rendered = visibleWidth(line);
+				if (rendered > width) {
+					violation(step, action, "row width <= terminal width (invariant 2)", `${rendered} > ${width}: ${JSON.stringify(line.slice(0, 60))}`);
+					break;
+				}
+			}
+		}
+
+		// A deliberate return to the tail has to show the tail.
+		finishLine();
+		hub.handleInput("G");
+		hub.render(width);
+		hub.handleInput("G");
+		const newest = next - 1;
+		const shown = [...hub.render(width).join("\n").matchAll(/MESSAGE-(\d+)/g)].map(match => Number(match[1]));
+		if (shown.length > 0 && Math.max(...shown) < newest && (state.tail?.records.length ?? 0) > 0) {
+			const resident = (state.tail?.records ?? []).flatMap(record => {
+				const content = (record as { message?: { content?: unknown } }).message?.content;
+				const asText = typeof content === "string" ? content : JSON.stringify(content ?? "");
+				return [...asText.matchAll(/MESSAGE-(\d+)/g)].map(match => Number(match[1]));
+			});
+			violation(steps, "final G", "G shows the newest record", `newest=${newest} rendered max=${Math.max(...shown)} resident max=${resident.length ? Math.max(...resident) : -1}`);
+		}
+	} finally {
+		hub.dispose();
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+}
+
+const seeds = Number(process.argv[2] ?? 60);
+const steps = Number(process.argv[3] ?? 250);
+for (let seed = 1; seed <= seeds; seed++) run(seed, steps);
+fs.rmSync(SANDBOX, { recursive: true, force: true });
+
+console.log(`coverage: ${Object.entries(coverage).map(([key, count]) => `${key}=${count}`).join(" ")}`);
+if (violations.length === 0) {
+	console.log(`\nFUZZ CLEAN — ${seeds} seeds x ${steps} steps, no invariant violated`);
+} else {
+	const grouped = new Map<string, Violation[]>();
+	for (const found of violations) grouped.set(found.invariant, [...(grouped.get(found.invariant) ?? []), found]);
+	console.log(`\n${violations.length} violation(s) across ${seeds} seeds:\n`);
+	for (const [invariant, list] of grouped) {
+		console.log(`✗ ${invariant} — ${list.length}x`);
+		for (const found of list.slice(0, 3)) console.log(`    seed ${found.seed} step ${found.step} after ${found.action}: ${found.detail}`);
+	}
+	process.exitCode = 1;
+}

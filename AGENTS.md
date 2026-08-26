@@ -17,11 +17,17 @@ DESIGN.md when they move.
 ```
 npm run typecheck        # tsc --noEmit — the only build gate; keep it clean
 npm run test:session-view # the chat reader and its history paging, standalone
+npm run fuzz:session-view # the same, driven by random key sequences (~1 min)
 ```
 
 `test:session-view` builds synthetic sessions under a temp `TMPDIR`, which also
 moves `asyncRunsRoot()` — the hub scans for runs there, so the suite never
-reads a real session. Everything else is verified by standalone execution:
+reads a real session. `fuzz:session-view` drives the same component through
+random key sequences against a concurrently-written file, asserting the pane's
+invariants after every action and reporting which states it reached; it is not
+part of the default gate because it takes about a minute. Seeds are explicit,
+so a violation replays exactly. Everything else is verified by standalone
+execution:
 
 ```
 node --input-type=module -e "

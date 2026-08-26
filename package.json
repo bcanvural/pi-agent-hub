@@ -10,7 +10,8 @@
 	"files": ["src", "README.md"],
 	"scripts": {
 		"typecheck": "tsc --noEmit",
-		"test:session-view": "node --experimental-strip-types scripts/test-session-view.ts"
+		"test:session-view": "node --experimental-strip-types scripts/test-session-view.ts",
+		"fuzz:session-view": "node --experimental-strip-types scripts/fuzz-session-view.ts"
 	},
 	"pi": {
 		"extensions": ["./src/index.ts"]
