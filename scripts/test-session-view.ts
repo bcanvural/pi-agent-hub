@@ -818,5 +818,31 @@ await scenario("a search jump that reaches the tail keeps its own matches", root
 	}
 });
 
+// 21 ── Two skips can be pending at once. A mid-file attach owes one skip to
+// the seam — the half-record the window opened inside — and if that same line
+// is longer than the window, the forward reader also gives up on it. Both
+// mechanisms then discard, and the second one spends its skip on the first
+// whole record after the seam, which is a real message the child wrote.
+await scenario("a giant seam line costs one skip, not two", root => {
+	const file = path.join(root, "session.jsonl");
+	// A record still being written, longer than the whole attach window.
+	fs.writeFileSync(file, "Z".repeat(6 * 1024 * 1024));
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert.equal(tail.records.length, 0, "nothing is parseable yet");
+
+	fs.appendFileSync(file, "Z".repeat(1024 * 1024));
+	tail.poll();
+
+	// The child finally ends that line and writes two ordinary records.
+	fs.appendFileSync(file, `\n${message(1)}\n${message(2)}\n`);
+	assert(tail.poll());
+	assertRange(ids(tail), 1, 2, "both records after the seam are kept");
+	assert(tail.truncatedHead, "and the conversation above the head is still announced");
+	// The seam line begins above the head, where the marker already accounts
+	// for it; counting it here would count it again from a backward page.
+	assert.equal(tail.skippedEntries, 0, "the seam is not also billed as an unreadable entry");
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

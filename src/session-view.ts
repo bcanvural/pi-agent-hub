@@ -288,6 +288,15 @@ export class SessionTail {
 			this.forwardSkipping = false;
 			bodyStart = chunkStart + newline + 1;
 			body = body.subarray(newline + 1);
+			if (this.skipFirstLine) {
+				// The line just discarded IS the seam line — the half-record the
+				// attach window opened inside, which is the only line that can
+				// still be pending when this fires. Dropping it is exactly what
+				// `skipFirstLine` exists to do, so leaving the flag set spends
+				// it a second time, on the first whole record after it.
+				this.skipFirstLine = false;
+				this.headOffset = bodyStart;
+			}
 		}
 		const data = this.leftover.length > 0 ? Buffer.concat([this.leftover, body]) : body;
 		const dataStart = bodyStart - this.leftover.length;
@@ -302,7 +311,12 @@ export class SessionTail {
 				// so in the same place.
 				this.leftover = Buffer.alloc(0);
 				this.forwardSkipping = true;
-				this.oversizedSkipped++;
+				// A line still pending from the attach seam is not a record this
+				// attachment lost: it begins above the head, where the marker
+				// already says the conversation continues. Counting it here
+				// would count it again when a backward page reaches the same
+				// bytes and gives up on them for the same reason.
+				if (!this.skipFirstLine) this.oversizedSkipped++;
 				return reset;
 			}
 			this.leftover = data === body ? Buffer.from(data) : data;
