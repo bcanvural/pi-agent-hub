@@ -1,7 +1,7 @@
 # IV-0003 — Session History Paging
 
 **Status:** implemented; gauntlet complete  
-**Review status:** design: reviewed against PR #1 (see Evidence); implementation: 3-pass adversarial gauntlet run (`deepseek-v4-flash` max → `gemini-3.7-flash` high → `gpt-5.6-sol` high), two rounds of discussion with each of the first two. Seven defects found and fixed; one finding refuted with evidence; one limitation accepted and documented; one pre-existing defect referred out (see Gauntlet).  
+**Review status:** design: reviewed against PR #1 (see Evidence); implementation: four adversarial gauntlets. Fourteen defects found and fixed; two findings refuted with evidence; one limitation accepted and documented; one pre-existing defect referred out (see Gauntlet).  
 **Root:** this document  
 **Scope:** the chat pane's reach into a child's session file before the retained tail
 
@@ -389,6 +389,52 @@ stands strips newlines, so the naive application destroys markdown; the fix
 needs per-line treatment of message text before the components see it, and its
 own review. Referred out rather than folded in at the end of a review round.
 
+### Round 4 — differentiated angles, plus a fuzz
+
+The first three rounds asked three models the same question and each found
+things the last had declared sound. The fourth split the ground instead — one
+reviewer on the state machine, one on the file layer, one auditing every claim
+the pane makes — and added the technique none of them use: a randomized
+keypress fuzz that checks invariants after every action
+(`npm run fuzz:session-view`).
+
+It found six more, which is the answer to whether three rounds were enough.
+
+- **The search cursor was not re-based when its own set was pruned** — a defect
+  introduced by round 1's own fix. `n` from the third of four matches landed
+  back on the third, silently, whenever a live child's trim had dropped a match
+  from the front. The set is held by object because indices drift; the cursor
+  is an index, and it has to follow.
+- **`attachTail` did not reset the reader's position.** `select` reset before
+  attaching; the scan noticing a session file appear under an unchanged
+  selection did not, which parked a reader partway up a conversation they had
+  never scrolled, with new records landing below the fold for good.
+- **A search jump that reached the tail stranded its own matches.** Landing at
+  offset zero releases the pages, which reattaches, which replaces every record
+  object — so the pane offered "match 5/5 · n older" over a visible match and
+  answered `n` with "no longer retained".
+- **Two pending skips were spent on two lines.** A mid-file attach owes one
+  skip to the seam; if that same line is longer than the window, the forward
+  reader gives up on it separately, and the seam skip then landed on the first
+  whole record after it.
+- **A record starting exactly on the attach boundary was discarded.** The
+  window is a count of bytes, not of records.
+- **Search notices were unkeyed**, so one displayed under the next run the
+  reader selected — the thing invariant 6 forbids by name — and "no match" was
+  answered flatly for conversations the pane had only partly read.
+
+Refuted or already known, with reasons: a stale frame after a resize is the
+documented transient (render does no I/O on purpose; the next keypress
+resyncs), reported as a blocker without the half second being measured;
+"match N/M" going stale after a trim is a point-in-time notice with a
+six-second life, not a live counter; the zero-row and bookkeeping-prefix
+reports are the limitation recorded above.
+
+The fuzz's own lessons are worth as much as its findings: its first two runs
+reported bugs in its assertions rather than in the code — a writer model that
+abandoned half-written lines, and a claim about the search cursor that ignored
+lazy pruning. Assertions need the scrutiny their subject gets.
+
 ## Revision notes
 
 - Created from the review of PR #1.
@@ -402,8 +448,8 @@ own review. Referred out rather than folded in at the end of a review round.
   made paging safe without the generation counter this document had ruled out
   but not replaced. Records too large to page are counted and named — the
   first draft skipped them silently.
-- Gauntlet run; see above. Seven defects fixed across three rounds, the
-  harness grew from 11 scenarios to 17, and every fix carries the fixture that
-  found it.
+- Four gauntlets run; see above. Fourteen defects fixed, the harness grew from
+  11 scenarios to 24, and a randomized keypress fuzz now covers the sequences
+  nobody enumerated. Every fix carries the fixture that found it.
 - Still open: the unsanitized-message-content defect round 3 surfaced, which
   belongs to the rendering path rather than to this initiative.
