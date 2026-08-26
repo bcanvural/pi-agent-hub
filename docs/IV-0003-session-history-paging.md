@@ -380,14 +380,17 @@ grows the reader's buffer without limit (six megabyte appends, all six held).
 And `fs.closeSync` in a `finally` replaces the return value, so a close that
 fails — EIO on a network filesystem — escapes into pi's uncaught handler.
 
-Round 3's third finding is real, reproduced, and **not fixed here**: message
-content from a child's session reaches the terminal unfiltered, so `ESC[2J` in
-a model-written message clears the user's screen (invariant 3). It is not
-introduced by paging — `main` renders identically — and the fix touches how
-every record renders rather than anything in this change. `sanitizeLine` as it
-stands strips newlines, so the naive application destroys markdown; the fix
-needs per-line treatment of message text before the components see it, and its
-own review. Referred out rather than folded in at the end of a review round.
+Round 3's third finding — message content reaching the terminal unfiltered, so
+`ESC[2J` in a model-written message clears the reader's screen — was referred
+out at the time and has since been **fixed here**, on request, with the scope
+deliberately opened for it. Measured per path before and after: prose,
+thinking, tool names and tool arguments all leaked, collapsed and expanded.
+Tool results did not — pi's own component neutralises those, checked in both
+modes and for a tool with no registered renderer — so they are left untreated
+rather than escaped twice and made to differ from the main window. The
+treatment runs per line, because `sanitizeLine` strips the newlines that are
+the markdown. Scenario 25; `AGENTS.md` invariant 3 now names the conversation
+among the foreign strings.
 
 ### Round 4 — differentiated angles, plus a fuzz
 
@@ -451,5 +454,5 @@ lazy pruning. Assertions need the scrutiny their subject gets.
 - Four gauntlets run; see above. Fourteen defects fixed, the harness grew from
   11 scenarios to 24, and a randomized keypress fuzz now covers the sequences
   nobody enumerated. Every fix carries the fixture that found it.
-- Still open: the unsanitized-message-content defect round 3 surfaced, which
-  belongs to the rendering path rather than to this initiative.
+- The unsanitized-message-content defect round 3 surfaced is fixed here rather
+  than deferred; the scope was opened for it deliberately.
