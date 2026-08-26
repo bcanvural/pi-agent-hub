@@ -1010,6 +1010,15 @@ export class AgentHubComponent {
 	private attachTail(row: RunRow): void {
 		this.tail = new SessionTail(row.sessionFile!);
 		this.tail.poll();
+		// A scroll offset is a number of lines of one particular conversation.
+		// This is a different one, so whatever the offset was, it is now
+		// measured against nothing. `select` happened to reset before calling
+		// here; the other caller is the scan noticing a session file appear
+		// under a selection that never changed, and it did not — which left a
+		// reader parked partway up a conversation they had never scrolled,
+		// with the child's new records landing below the fold for good.
+		this.chatScroll = 0;
+		this.follow = true;
 		this.chatMemo = undefined;
 	}
 
@@ -1385,23 +1394,48 @@ export class AgentHubComponent {
 		this.jumpToMatch(this.searchMatches.length - 1);
 	}
 
-	private jumpToMatch(cursor: number): void {
-		if (!this.tail || this.searchMatches.length === 0) return;
-		// Dropping stale matches one at a time and recursing was fine when the
-		// only way to lose one was the front trim, which loses a handful. A
-		// release replaces every resident record at once, so the whole set can
-		// go stale together, and the recursion depth was whatever the resident
-		// ceiling happens to be — a tuning constant deciding how close the
-		// host's stack gets to its limit. One pass, no recursion, no coupling.
+	/** Drop matches whose records the tail no longer holds, and keep the cursor
+	 * pointing at the record it was pointing at.
+	 *
+	 * Dropping them one at a time and recursing was fine when the only way to
+	 * lose one was the front trim, which loses a handful; a release replaces
+	 * every resident record at once, and the recursion depth then became
+	 * whatever the resident ceiling is set to. But the cursor is an INDEX into
+	 * an array that just changed length, and re-basing it is not optional: the
+	 * next step is computed as cursor + delta, so leaving it stale applies the
+	 * step in the old array's coordinates and lands k positions out, where k is
+	 * however many matches the trim took from the front. The set is held by
+	 * object precisely because indices drift; the cursor has to follow.
+	 *
+	 * False when nothing is left to jump to. */
+	private pruneMatches(): boolean {
+		if (!this.tail) return false;
 		const resident = new Set(this.tail.records as object[]);
 		if (this.searchMatches.some(record => !resident.has(record))) {
+			const current = this.searchCursor >= 0 ? this.searchMatches[this.searchCursor] : undefined;
 			this.searchMatches = this.searchMatches.filter(record => resident.has(record));
-			if (this.searchMatches.length === 0) {
-				this.searchCursor = -1;
-				this.setNotice("match no longer retained", "info");
-				return;
-			}
+			this.searchCursor = current === undefined ? -1 : this.searchMatches.indexOf(current);
 		}
+		if (this.searchMatches.length === 0) {
+			this.searchCursor = -1;
+			this.setNotice("match no longer retained", "info");
+			return false;
+		}
+		return true;
+	}
+
+	/** One step through the matches, older or newer. */
+	private stepMatch(delta: number): void {
+		if (!this.pruneMatches()) return;
+		// A cursor whose own record was trimmed away points nowhere, so the
+		// step starts from the newest match instead of from a position that no
+		// longer means anything.
+		if (this.searchCursor < 0) return this.jumpToMatch(this.searchMatches.length - 1);
+		this.jumpToMatch(this.searchCursor + delta);
+	}
+
+	private jumpToMatch(cursor: number): void {
+		if (!this.tail || !this.pruneMatches()) return;
 		this.searchCursor = ((cursor % this.searchMatches.length) + this.searchMatches.length) % this.searchMatches.length;
 		const record = this.searchMatches[this.searchCursor]!;
 		const recordIndex = (this.tail.records as object[]).indexOf(record);
@@ -1519,7 +1553,7 @@ export class AgentHubComponent {
 			return;
 		}
 		if (data === "n" || data === "N") {
-			if (this.searchMatches.length > 0) this.jumpToMatch(this.searchCursor + (data === "n" ? -1 : 1));
+			if (this.searchMatches.length > 0) this.stepMatch(data === "n" ? -1 : 1);
 			return;
 		}
 		if (data === "i") {

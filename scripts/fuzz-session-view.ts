@@ -115,6 +115,7 @@ function run(seed: number, steps: number): void {
 		chatScroll: number;
 		follow: boolean;
 		searchMatches: object[];
+		searchCursor: number;
 		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[] };
 	};
 	const recent: string[] = [];
@@ -228,6 +229,18 @@ function run(seed: number, steps: number): void {
 				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
 			}
 			if (state.chatScroll < 0) violation(step, action, "chatScroll >= 0", `${state.chatScroll}`);
+			// The cursor is an index into a set the tail can shorten under it, so
+			// pressing n/N proves nothing unless where it lands is checked. Only
+			// after a jump: between jumps the set is allowed to hold records the
+			// tail has dropped, and pruning them lazily is the design.
+			const jumped = action === 'key "n"' || action === 'key "N"' || action === "search";
+			if (jumped && state.searchMatches.length > 0) {
+				if (state.searchCursor < 0 || state.searchCursor >= state.searchMatches.length) {
+					violation(step, action, "after a jump the cursor is inside the match set", `cursor=${state.searchCursor} of ${state.searchMatches.length}`);
+				} else if (state.tail && !state.tail.records.includes(state.searchMatches[state.searchCursor] as never)) {
+					violation(step, action, "after a jump the match under the cursor is resident", `cursor=${state.searchCursor}`);
+				}
+			}
 			// pi throws on any rendered row wider than the terminal.
 			for (const line of frame) {
 				const rendered = visibleWidth(line);

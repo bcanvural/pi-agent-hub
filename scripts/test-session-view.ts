@@ -693,5 +693,89 @@ await scenario("a forward line the pane could never show is given up, and recove
 	assertRange(ids(tail), 0, 1, "and the reader is whole again");
 });
 
+// 18 ── The match set is held by object because indices drift; the cursor into
+// it is an index, and a trim that drops matches from the front moves every
+// index after it. Stepping without re-basing applies the step in the old
+// array's coordinates and lands k positions out — silently, in the middle of
+// the "keep searching a live child while it speaks" workflow.
+await scenario("n and N step from where the reader is, after a trim moved everything", async root => {
+	const file = path.join(root, "session.jsonl");
+	const marked = (id: number): string => JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${id} TARGETWORD` } });
+	const lines = [JSON.stringify({ type: "session-info", id: "steps" })];
+	for (let index = 0; index < 500; index++) lines.push([100, 200, 300, 400].includes(index) ? marked(index) : message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "match-steps", "running");
+	const state = hub as unknown as { searchMatches: { message?: { content?: unknown } }[]; searchCursor: number };
+	const on = (): string => String(state.searchMatches[state.searchCursor]?.message?.content ?? "").split(" ")[0]!;
+	try {
+		hub.render(120);
+		hub.handleInput("/");
+		hub.handleInput("TARGETWORD");
+		hub.handleInput("\r");
+		assert.equal(state.searchMatches.length, 4);
+		assert.equal(on(), "MESSAGE-400", "a search lands on the newest match");
+		hub.handleInput("n");
+		assert.equal(on(), "MESSAGE-300", "n steps one older");
+
+		// The child speaks enough to trim MESSAGE-100 — and its match — away.
+		fs.appendFileSync(file, `${Array.from({ length: 35 }, (_, index) => message(500 + index)).join("\n")}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+		hub.render(120);
+		assert.equal(on(), "MESSAGE-300", "the reader has not moved");
+
+		hub.handleInput("n");
+		assert.equal(on(), "MESSAGE-200", "and the next step is still one older, not k positions out");
+		hub.handleInput("N");
+		assert.equal(on(), "MESSAGE-300", "back the way it came");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 19 ── A scroll offset counts lines of one particular conversation. Attaching
+// a tail makes it a different one, so an offset carried across is measured
+// against nothing. `select` reset before attaching; the scan noticing a session
+// file appear under an unchanged selection did not, which parked a reader
+// partway up a conversation they never scrolled — with the child's new records
+// landing below the fold for good.
+await scenario("a session file appearing under the selection attaches at the tail", async root => {
+	const file = path.join(root, "appears-later.jsonl");
+	const runDir = path.join(asyncRunsRoot(), "appears-later");
+	fs.mkdirSync(runDir, { recursive: true });
+	const status = (withFile: boolean): string => JSON.stringify({
+		runId: "appears-later-run",
+		state: "running",
+		cwd: root,
+		startedAt: Date.now(),
+		steps: [{ agent: "appears-later", status: "running", ...(withFile ? { sessionFile: file } : {}) }],
+	});
+	fs.writeFileSync(path.join(runDir, "status.json"), status(false));
+
+	const tui = { terminal: { rows: 40 }, requestRender: () => {} };
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const events = { on: () => () => {}, emit: () => {} };
+	const hub = new AgentHubComponent(tui as never, theme as never, events as never, () => {}, root);
+	try {
+		hub.handleInput("f");
+		hub.render(120);
+		// Scrolling a run that has no conversation yet still moves the offset.
+		hub.handleInput("g");
+		hub.render(120);
+
+		writeSession(file, 300);
+		fs.writeFileSync(path.join(runDir, "status.json"), status(true));
+		hub.handleInput("r");
+		await sleep(200);
+		hub.render(120);
+
+		fs.appendFileSync(file, `${message(999)}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+		assert(hub.render(120).join("\n").includes("MESSAGE-999"), "the conversation follows from the moment it exists");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
