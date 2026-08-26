@@ -1002,5 +1002,62 @@ await scenario("search notices belong to their conversation, and say what they k
 	}
 });
 
+// 25 ── Invariant 3, at the one render site that had no treatment: the
+// conversation itself. Agent names, models, cwd and bridge replies all pass
+// through `sanitizeLine`; the child's own words did not, so an `ESC[2J` it
+// wrote — quoting a file it read, or building a command — cleared the reader's
+// screen. The treatment has to run per line, because applied whole it strips
+// the newlines that ARE the markdown.
+await scenario("a child's control bytes do not reach the terminal", root => {
+	const ESC = String.fromCharCode(27);
+	const BEL = String.fromCharCode(7);
+	const file = path.join(root, "session.jsonl");
+	const prose = `## Heading\n\n- first item\n- second item\n\n\`\`\`js\nconst x = 1;\n\`\`\`\n\nafter${ESC}[2Jwiped`;
+	const assistant = {
+		type: "message",
+		message: { role: "assistant", content: [
+			{ type: "text", text: prose },
+			{ type: "thinking", thinking: `secret${ESC}[2Jthought` },
+			{ type: "toolCall", id: "c1", name: `bash${ESC}[2J`, arguments: { command: `echo ${ESC}[2Jhi`, nested: { deep: [`x${ESC}[2J`] } } },
+		] },
+	};
+	fs.writeFileSync(file, `${[
+		JSON.stringify({ type: "message", message: { role: "user", content: `hello${ESC}[2Jgone${BEL}` } }),
+		JSON.stringify(assistant),
+		JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "hi" }] } }),
+	].join("\n")}\n`);
+
+	const tail = new SessionTail(file);
+	tail.poll();
+
+	for (const expandedTools of [false, true]) {
+		const drawn = buildChatWindow(tail, 100, { ...renderOptions(root, 800), expandedTools }).lines.join("\n");
+		assert.equal(
+			(drawn.match(/\x1b\[2J/g) ?? []).length,
+			0,
+			`expandedTools=${expandedTools}: a clear-screen sequence from the child reached the terminal`,
+		);
+		// pi writes its own OSC 133 shell markers, which end in BEL; the child's
+		// bare BEL must not survive alongside them.
+		const bells = (drawn.match(/\x07/g) ?? []).length - (drawn.match(/\x1b\]133;[A-C]\x07/g) ?? []).length;
+		assert.equal(bells, 0, `expandedTools=${expandedTools}: the child's BEL reached the terminal`);
+	}
+
+	// The treatment must not cost what the pane exists for: pi's own rendering.
+	const plain = buildChatWindow(tail, 100, renderOptions(root, 800)).lines
+		.map(line => line.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, ""))
+		.join("\n");
+	assert(plain.includes("Heading"), "the heading survives");
+	assert.equal((plain.match(/first item|second item/g) ?? []).length, 2, "both bullets survive");
+	assert(plain.includes("const x = 1"), "the code block survives");
+	assert(plain.includes("echo hi"), "the tool call still renders its command");
+
+	// The record is the session record, shared with the search index and the
+	// render cache. Sanitizing copies; it does not edit what was read.
+	const stored = tail.records[1]?.message?.content as Array<{ text?: string; name?: string }>;
+	assert(stored[0]!.text!.includes(`${ESC}[2J`), "the parsed record still holds exactly what the file held");
+	assert(stored[2]!.name!.includes(`${ESC}[2J`), "including in the tool call");
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

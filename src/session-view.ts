@@ -11,6 +11,7 @@ import {
 	getMarkdownTheme,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, type TUI } from "@earendil-works/pi-tui";
+import { sanitizeLine } from "./output-tail.ts";
 
 /** Only this much of a large session is read, from the end, on attach — and
  * the most any one poll takes from a growing one. Sessions here run to
@@ -600,6 +601,84 @@ const TOOL_BUDGET_REFERENCE_WIDTH = 96;
 /** Kept from the top of a capped group, so the call itself stays visible. */
 const TOOL_HEAD_LINES = 3;
 
+/** A message body with the child's control bytes removed and its line breaks
+ * kept.
+ *
+ * `sanitizeLine` is the one treatment, and it strips newlines along with every
+ * other control character — right for a single row of an output log, fatal for
+ * a message, where the newlines ARE the markdown: applied whole it turns
+ * "## Head\n\n- a\n- b" into "## Head- a- b". So it runs per line.
+ *
+ * Tabs become spaces here as everywhere else, deliberately. A tab's rendered
+ * width depends on the terminal's tab stops, so a row containing one is wider
+ * on screen than `visibleWidth` reports — and pi throws on a row wider than
+ * the terminal. Keeping the tab would trade one invariant for another. */
+function sanitizeMessageText(text: string): string {
+	return text.includes("\n") ? text.split("\n").map(sanitizeLine).join("\n") : sanitizeLine(text);
+}
+
+/** Tool arguments are model-written and pi's renderers print them as data
+ * rather than as something to escape, so every string in the structure gets
+ * the same treatment as prose. The walk is depth-bounded because the structure
+ * comes out of a file this reader does not control. */
+function sanitizeArguments(value: unknown, depth = 0): unknown {
+	if (typeof value === "string") return sanitizeMessageText(value);
+	if (depth >= 8 || value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(item => sanitizeArguments(item, depth + 1));
+	const safe: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(value)) safe[sanitizeLine(key)] = sanitizeArguments(item, depth + 1);
+	return safe;
+}
+
+/** A copy of a message safe to hand to pi's components.
+ *
+ * Invariant 3 says every foreign string is sanitized at its render site, and
+ * this pane had one gap left: the conversation itself. Agent names, models,
+ * cwd and bridge replies all pass through `sanitizeLine`; the child's own
+ * words did not, so an `ESC[2J` a child wrote — quoting a file it read, or
+ * building a command — cleared the reader's screen. Tool RESULTS are not
+ * touched: pi's own component already neutralises them, measured collapsed and
+ * expanded and for a tool with no registered renderer, and sanitizing them
+ * twice would only differ from what the main window shows.
+ *
+ * The record itself is never mutated. It is the session record, shared with
+ * the search index and the render cache. */
+function sanitizeMessage(message: NonNullable<SessionRecord["message"]>): NonNullable<SessionRecord["message"]> {
+	const content = message.content;
+	if (typeof content === "string") return { ...message, content: sanitizeMessageText(content) };
+	if (!Array.isArray(content)) return message;
+	let changed = false;
+	const blocks = content.map(block => {
+		if (typeof block !== "object" || block === null) return block;
+		const source = block as { type?: string; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
+		const safe: Record<string, unknown> = { ...(block as object) };
+		let touched = false;
+		if (typeof source.text === "string") {
+			safe.text = sanitizeMessageText(source.text);
+			touched ||= safe.text !== source.text;
+		}
+		if (typeof source.thinking === "string") {
+			safe.thinking = sanitizeMessageText(source.thinking);
+			touched ||= safe.thinking !== source.thinking;
+		}
+		if (source.type === "toolCall") {
+			// The tool name is model-chosen too, and AGENTS.md names it.
+			if (typeof source.name === "string") {
+				safe.name = sanitizeLine(source.name);
+				touched ||= safe.name !== source.name;
+			}
+			if (source.arguments !== undefined) {
+				safe.arguments = sanitizeArguments(source.arguments);
+				touched = true;
+			}
+		}
+		if (!touched) return block;
+		changed = true;
+		return safe;
+	});
+	return changed ? { ...message, content: blocks } : message;
+}
+
 function textOfBlocks(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -840,8 +919,11 @@ function renderRecord(
 	options: ChatRenderOptions,
 	expanded: boolean,
 ): string[] {
-	const message = record.message;
-	if (!message) return [];
+	const raw = record.message;
+	if (!raw) return [];
+	// Sanitized before anything reads it, so every path below — prose, machine
+	// reports, tool names, tool arguments — draws from the safe copy.
+	const message = sanitizeMessage(raw);
 	const markdownTheme = getMarkdownTheme();
 	const lines: string[] = [];
 

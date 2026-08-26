@@ -59,6 +59,13 @@ history.
    tool names, cwd, bridge reply text — all come from another extension's
    `status.json`, often from model-chosen names. A control byte there clears
    the user's screen. `sanitizeLine` (output-tail.ts) is the one treatment.
+   **The conversation is foreign too**: a child's own prose, thinking, tool
+   names and tool arguments reached the terminal untreated until it was
+   measured, so `ESC[2J` in a message a child wrote wiped the reader's screen.
+   Message bodies get the same treatment per LINE (`sanitizeMessageText`) —
+   applied whole it strips the newlines that are the markdown. Tool *results*
+   are left alone: pi's own component already neutralises them, verified
+   collapsed, expanded, and for a tool with no registered renderer.
 4. **Writes are confined to four surfaces**: RPC envelopes on pi's event bus,
    a run's own `control/` inbox (fallback only, atomic tmp+rename, upstream's
    20-entry queue bound honoured), user-invoked subprocesses, and the hub's
