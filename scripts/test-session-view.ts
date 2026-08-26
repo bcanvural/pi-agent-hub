@@ -1052,6 +1052,31 @@ await scenario("a child's control bytes do not reach the terminal", root => {
 	assert(plain.includes("const x = 1"), "the code block survives");
 	assert(plain.includes("echo hi"), "the tool call still renders its command");
 
+	// Shapes the copy has to walk that a naive one would miss: a bare string
+	// where a block object was expected, an argument key rather than a value,
+	// an argument nested past the walk's own bound, and a structure built to
+	// exhaust it. Nothing raw may come out of any of them.
+	const shapes: Array<[string, unknown]> = [
+		["bare string in the content array", [`bare${ESC}[2Jstring`, { type: "text", text: "ok" }]],
+		["argument key", [{ type: "text", text: "c" }, { type: "toolCall", id: "k", name: "some_unknown_tool", arguments: { [`key${ESC}[2J`]: "v" } }]],
+		["argument array", [{ type: "text", text: "c" }, { type: "toolCall", id: "a", name: "some_unknown_tool", arguments: { items: [`a${ESC}[2Jb`] } }]],
+	];
+	let nested: unknown = { leaf: `boom${ESC}[2J` };
+	for (let level = 0; level < 5000; level++) nested = { level: nested };
+	shapes.push(["argument nested past the walk's bound", [{ type: "text", text: "c" }, { type: "toolCall", id: "n", name: "some_unknown_tool", arguments: nested }]]);
+
+	for (const [what, content] of shapes) {
+		const probe = path.join(root, "shape.jsonl");
+		fs.writeFileSync(probe, `${JSON.stringify({ type: "message", message: { role: "assistant", content } })}\n`);
+		const probed = new SessionTail(probe);
+		probed.poll();
+		for (const expandedTools of [false, true]) {
+			const drawn = buildChatWindow(probed, 110, { ...renderOptions(root, 600), expandedTools }).lines.join("\n");
+			assert.equal((drawn.match(/\x1b\[2J/g) ?? []).length, 0, `${what} (expanded=${expandedTools}) reached the terminal`);
+		}
+		fs.rmSync(probe, { force: true });
+	}
+
 	// The record is the session record, shared with the search index and the
 	// render cache. Sanitizing copies; it does not edit what was read.
 	const stored = tail.records[1]?.message?.content as Array<{ text?: string; name?: string }>;

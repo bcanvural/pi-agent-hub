@@ -617,13 +617,27 @@ function sanitizeMessageText(text: string): string {
 	return text.includes("\n") ? text.split("\n").map(sanitizeLine).join("\n") : sanitizeLine(text);
 }
 
+/** How far into a tool call's arguments the copy walks. Real calls are one or
+ * two levels; the bound is against a structure built to exhaust the stack. */
+const MAX_ARGUMENT_DEPTH = 16;
+
 /** Tool arguments are model-written and pi's renderers print them as data
  * rather than as something to escape, so every string in the structure gets
  * the same treatment as prose. The walk is depth-bounded because the structure
  * comes out of a file this reader does not control. */
 function sanitizeArguments(value: unknown, depth = 0): unknown {
 	if (typeof value === "string") return sanitizeMessageText(value);
-	if (depth >= 8 || value === null || typeof value !== "object") return value;
+	if (value === null || typeof value !== "object") return value;
+	if (depth >= MAX_ARGUMENT_DEPTH) {
+		// Deeper than any real tool call, and the bound is what stops a hostile
+		// structure from walking this reader's stack. What is down there is
+		// summarised rather than handed on untreated: pi's generic renderer
+		// happens to JSON-escape nested values, so nothing leaks through it
+		// today, but that is a fact about how pi draws arguments and not a
+		// property of this copy — a renderer that printed them raw would
+		// inherit whatever was left unwalked.
+		return "…";
+	}
 	if (Array.isArray(value)) return value.map(item => sanitizeArguments(item, depth + 1));
 	const safe: Record<string, unknown> = {};
 	for (const [key, item] of Object.entries(value)) safe[sanitizeLine(key)] = sanitizeArguments(item, depth + 1);
