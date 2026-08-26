@@ -9,10 +9,16 @@
 // and asserts the pane's invariants after EVERY action. Seeds are explicit, so
 // a violation replays exactly — pass the seed as the first argument.
 //
-// It found nothing on the changeset it was written for, after 48,000 steps. It
-// did find a bug in its own model of the writer, which is the honest reason to
-// keep it: the reader was right and the fuzz was wrong, and the only way to
-// learn that was to look.
+// What it does NOT cover: the 500 ms poll timer never fires, because the step
+// loop never yields. Everything here is the synchronous interleaving of keys,
+// renders and writes; the timer's interleavings belong to the scenario suite,
+// which sleeps for them. Saying so beats implying coverage that is not here.
+//
+// Its first two runs found bugs in its own assertions rather than in the code —
+// a writer model that abandoned half-written lines, and a claim about the
+// search cursor that ignored lazy pruning. That is the honest argument for
+// keeping it: the assertions need the same scrutiny as the thing they check,
+// and the only way to learn which was wrong was to look.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -151,10 +157,15 @@ function run(seed: number, steps: number): void {
 					action = `key ${JSON.stringify(key)}`;
 					hub.handleInput(key);
 				} else if (roll < 0.72) {
-					action = "search";
+					// A cancelled search runs no jump, so it leaves the previous
+					// match set exactly as it was — stale records included, which
+					// is the lazy pruning working as designed. Only a submitted
+					// one makes a promise about where the cursor is.
+					const submit = random() < 0.8;
+					action = submit ? "search submitted" : "search cancelled";
 					hub.handleInput("/");
 					hub.handleInput(`MESSAGE-${Math.floor(random() * Math.max(1, next))}`);
-					hub.handleInput(random() < 0.8 ? "\r" : "\x1b");
+					hub.handleInput(submit ? "\r" : "\x1b");
 				} else if (roll < 0.86) {
 					const count = 1 + Math.floor(random() * 40);
 					const batch: string[] = [];
@@ -233,12 +244,15 @@ function run(seed: number, steps: number): void {
 			// pressing n/N proves nothing unless where it lands is checked. Only
 			// after a jump: between jumps the set is allowed to hold records the
 			// tail has dropped, and pruning them lazily is the design.
-			const jumped = action === 'key "n"' || action === 'key "N"' || action === "search";
+			const jumped = action === 'key "n"' || action === 'key "N"' || action === "search submitted";
 			if (jumped && state.searchMatches.length > 0) {
 				if (state.searchCursor < 0 || state.searchCursor >= state.searchMatches.length) {
 					violation(step, action, "after a jump the cursor is inside the match set", `cursor=${state.searchCursor} of ${state.searchMatches.length}`);
 				} else if (state.tail && !state.tail.records.includes(state.searchMatches[state.searchCursor] as never)) {
-					violation(step, action, "after a jump the match under the cursor is resident", `cursor=${state.searchCursor}`);
+					const resident = new Set(state.tail.records as object[]);
+					const stale = state.searchMatches.filter(m => !resident.has(m)).length;
+					violation(step, action, "after a jump the match under the cursor is resident",
+						`cursor=${state.searchCursor}/${state.searchMatches.length} stale=${stale} records=${state.tail.records.length} scroll=${state.chatScroll} follow=${state.follow} historyLoaded=${state.tail.historyLoaded}`);
 				}
 			}
 			// pi throws on any rendered row wider than the terminal.

@@ -777,5 +777,46 @@ await scenario("a session file appearing under the selection attaches at the tai
 	}
 });
 
+// 20 ── A search jump that lands on the tail hands the pages back, and that
+// reattaches: every record the match set names becomes a different object,
+// including the ones whose text is still on the screen. The pane would offer
+// "match 5/5 · n older" over a visible match and then answer n with "no longer
+// retained".
+await scenario("a search jump that reaches the tail keeps its own matches", root => {
+	const file = path.join(root, "session.jsonl");
+	const marked = (id: number): string => JSON.stringify({ type: "message", message: { role: "user", content: `MESSAGE-${id} FINDME` } });
+	const lines = [JSON.stringify({ type: "session-info", id: "tail-jump" })];
+	// Matches only at the very end, so the jump lands at offset zero.
+	for (let index = 0; index < 700; index++) lines.push(index >= 695 ? marked(index) : message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "tail-jump");
+	const state = hub as unknown as { searchMatches: object[]; searchCursor: number; tail?: { records: object[]; historyLoaded: boolean } };
+	try {
+		hub.render(120);
+		for (let press = 0; press < 6; press++) {
+			hub.handleInput("g");
+			hub.render(120);
+		}
+		assert.equal(state.tail?.historyLoaded, true, "the reader is holding pages when the search runs");
+
+		hub.handleInput("/");
+		hub.handleInput("FINDME");
+		hub.handleInput("\r");
+		const frame = hub.render(120).join("\n");
+		assert(frame.includes("FINDME"), "the match is on the screen");
+		assert.equal(state.tail?.historyLoaded, false, "and landing on the tail handed the pages back");
+
+		const resident = new Set(state.tail?.records ?? []);
+		assert.equal(state.searchMatches.filter(match => !resident.has(match)).length, 0, "so the match set names records that exist");
+		assert.equal(state.searchMatches.length, 5);
+
+		hub.handleInput("n");
+		assert(hub.render(120).join("\n").includes("match 4/5"), "and n steps rather than declaring the matches gone");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

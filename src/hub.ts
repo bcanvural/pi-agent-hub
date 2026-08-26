@@ -1353,9 +1353,20 @@ export class AgentHubComponent {
 
 	private runSearch(query: string): void {
 		this.searchQuery = query;
-		this.searchMatches = [];
+		this.searchMatches = this.collectMatches(query);
 		this.searchCursor = -1;
-		if (!this.tail || !query) return;
+		if (this.searchMatches.length === 0) {
+			if (this.tail && query) this.setNotice(`no match for "${query}"`, "info");
+			return;
+		}
+		this.jumpToMatch(this.searchMatches.length - 1);
+	}
+
+	/** Every record whose group a jump would land on, oldest first. Separate
+	 * from `runSearch` because a jump that reaches the tail replaces the
+	 * records under the match set and has to build it again. */
+	private collectMatches(query: string): object[] {
+		if (!this.tail || !query) return [];
 		const needle = query.toLowerCase();
 		const records = this.tail.records as object[];
 		// Call ids are indexed on the way past them, so a matching result finds
@@ -1386,12 +1397,7 @@ export class AgentHubComponent {
 				matched.add(record);
 			}
 		}
-		this.searchMatches = [...matched];
-		if (this.searchMatches.length === 0) {
-			this.setNotice(`no match for "${query}"`, "info");
-			return;
-		}
-		this.jumpToMatch(this.searchMatches.length - 1);
+		return [...matched];
 	}
 
 	/** Drop matches whose records the tail no longer holds, and keep the cursor
@@ -1450,7 +1456,21 @@ export class AgentHubComponent {
 		// Landing on the tail is landing on the tail, however the reader got
 		// there: the pages go back, or following would be following a parked
 		// cursor.
-		if (this.chatScroll === 0) this.returnToTail();
+		if (this.chatScroll === 0) {
+			const fromNewest = this.searchMatches.length - 1 - this.searchCursor;
+			this.returnToTail();
+			// Handing the pages back reattaches, so every record the match set
+			// names is a different object now — including the ones whose text
+			// is still on the screen. Left alone, the pane says "match 5/5 · n
+			// older" over a visible match and then answers `n` with "no longer
+			// retained". Build the set again from what is actually there, and
+			// keep the reader the same distance from the newest match.
+			const resident = new Set(this.tail.records as object[]);
+			if (this.searchMatches.some(match => !resident.has(match))) {
+				this.searchMatches = this.collectMatches(this.searchQuery);
+				this.searchCursor = this.searchMatches.length === 0 ? -1 : Math.max(0, this.searchMatches.length - 1 - fromNewest);
+			}
+		}
 		this.follow = this.chatScroll === 0;
 		this.chatMemo = undefined;
 		this.setNotice(`match ${this.searchCursor + 1}/${this.searchMatches.length} · n older · N newer`, "info");
