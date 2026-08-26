@@ -1084,5 +1084,69 @@ await scenario("a child's control bytes do not reach the terminal", root => {
 	assert(stored[2]!.name!.includes(`${ESC}[2J`), "including in the tool call");
 });
 
+// 26 ── The fields the treatment did not walk. `AssistantMessageComponent`
+// prints `message.errorMessage` raw when a turn ends in an error or an abort,
+// and pi writes that from whatever the provider said. And "pi neutralises tool
+// results" holds only for their text: on a terminal that cannot draw images —
+// tmux, screen, VS Code, which is where this pane runs — an image block's
+// mimeType goes straight into "[Image: …]", and bash's renderer puts
+// `details.fullOutputPath` straight into its "Full output" row.
+await scenario("the fields around the conversation are foreign too", async root => {
+	const ESC = String.fromCharCode(27);
+	// pi-coding-agent bundles its own pi-tui; its renderers ask that instance.
+	const nestedPath = path.join(process.cwd(), "node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-tui/dist/index.js");
+	const instances = [await import("@earendil-works/pi-tui")];
+	if (fs.existsSync(nestedPath)) instances.push(await import(nestedPath));
+	const restore = instances.map(instance => (instance as { getCapabilities(): object }).getCapabilities());
+	for (const instance of instances) {
+		const forced = instance as { setCapabilities(value: object): void; getCapabilities(): object };
+		forced.setCapabilities({ ...forced.getCapabilities(), images: null });
+	}
+
+	try {
+		const file = path.join(root, "session.jsonl");
+		fs.writeFileSync(file, `${[
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "error", errorMessage: `provider exploded${ESC}[2Jwipe` } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "aborted" }], stopReason: "aborted", errorMessage: `stopped${ESC}[2Jwipe` } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "look" }, { type: "toolCall", id: "r1", name: "read", arguments: { filePath: "/tmp/shot.png" } }] } },
+			{ type: "message", message: { role: "toolResult", toolCallId: "r1", content: [{ type: "image", data: "AAAA", mimeType: `image/png${ESC}[2Jevil` }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "run" }, { type: "toolCall", id: "b1", name: "bash", arguments: { command: "ls" } }] } },
+			{ type: "message", message: { role: "toolResult", toolCallId: "b1", content: [{ type: "text", text: `out\u009bevil\u007f\u2028split` }], details: { fullOutputPath: `/tmp/x${ESC}[2Jevil` } } },
+		].map(record => JSON.stringify(record)).join("\n")}\n`);
+
+		const tail = new SessionTail(file);
+		tail.poll();
+		for (const expandedTools of [false, true]) {
+			const drawn = buildChatWindow(tail, 110, { ...renderOptions(root, 900), expandedTools }).lines.join("\n");
+			assert.equal((drawn.match(/\x1b\[2J/g) ?? []).length, 0, `expanded=${expandedTools}: a clear-screen sequence reached the terminal`);
+			// pi's own result sanitiser keeps these; a terminal still acts on them.
+			assert.equal((drawn.match(/[\u007f-\u009f\u2028\u2029]/g) ?? []).length, 0, `expanded=${expandedTools}: DEL/C1/separator survived in a result`);
+		}
+		// Non-vacuous: the image fallback has to have actually been drawn, or
+		// this fixture proves nothing about the mimeType path.
+		const expanded = buildChatWindow(tail, 110, { ...renderOptions(root, 900), expandedTools: true }).lines.join("\n");
+		assert(expanded.includes("[Image:"), "the fixture must exercise the no-image fallback, or it proves nothing about mimeType");
+	} finally {
+		instances.forEach((instance, index) => (instance as { setCapabilities(value: object): void }).setCapabilities(restore[index]!));
+	}
+});
+
+// 27 ── A JSON object may carry an own "__proto__" key. Assigning it while
+// copying sets the prototype instead of a property, and the subtree then
+// vanishes from anything enumerating own keys — which is how pi draws
+// arguments. The treatment must not lose what it was only meant to clean.
+await scenario("an argument named __proto__ survives being sanitized", root => {
+	const file = path.join(root, "session.jsonl");
+	fs.writeFileSync(file, `${JSON.stringify({ type: "message", message: { role: "assistant", content: [
+		{ type: "text", text: "call" },
+		{ type: "toolCall", id: "p1", name: "some_unknown_tool", arguments: JSON.parse('{"__proto__":{"cmd":"KEPT"},"normal":1}') },
+	] } })}\n`);
+	const tail = new SessionTail(file);
+	tail.poll();
+	const drawn = buildChatWindow(tail, 110, { ...renderOptions(root, 600), expandedTools: true }).lines.join("\n");
+	assert(drawn.includes("normal"), "the ordinary key renders");
+	assert(drawn.includes("KEPT"), "and so does the one named __proto__");
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

@@ -638,10 +638,97 @@ function sanitizeArguments(value: unknown, depth = 0): unknown {
 		// inherit whatever was left unwalked.
 		return "…";
 	}
-	if (Array.isArray(value)) return value.map(item => sanitizeArguments(item, depth + 1));
+	if (Array.isArray(value)) {
+		let changed = false;
+		const items = value.map(item => {
+			const safe = sanitizeArguments(item, depth + 1);
+			if (safe !== item) changed = true;
+			return safe;
+		});
+		return changed ? items : value;
+	}
+	let changed = false;
 	const safe: Record<string, unknown> = {};
-	for (const [key, item] of Object.entries(value)) safe[sanitizeLine(key)] = sanitizeArguments(item, depth + 1);
-	return safe;
+	for (const [key, item] of Object.entries(value)) {
+		const safeKey = sanitizeLine(key);
+		const safeItem = sanitizeArguments(item, depth + 1);
+		if (safeKey !== key || safeItem !== item) changed = true;
+		if (safeKey === "__proto__") {
+			// A JSON object can carry an own "__proto__" key, and plain
+			// assignment would set the prototype instead of a property — the
+			// whole subtree then disappears from anything enumerating own keys,
+			// which is how pi draws arguments. Defining it keeps it a property
+			// and keeps the object's ordinary prototype, which pi's renderers
+			// call methods on.
+			Object.defineProperty(safe, safeKey, { value: safeItem, enumerable: true, writable: true, configurable: true });
+		} else {
+			safe[safeKey] = safeItem;
+		}
+	}
+	// Unchanged arguments are handed back as they came, so a clean tool call
+	// costs a walk rather than a copy on every cache miss.
+	return changed ? safe : value;
+}
+
+/** What pi's own result sanitiser keeps and a terminal still acts on.
+ *
+ * `sanitizeBinaryOutput` (pi's `utils/shell`) filters C0 and a few format
+ * characters and stops there, so DEL, the whole C1 range — an eight-bit CSI or
+ * OSC introducer on a terminal that decodes them — and the Unicode line and
+ * paragraph separators come through. The separators split a row the overlay
+ * positioned as one line, which is the pane's own alignment breaking.
+ *
+ * Tabs, newlines and carriage returns are deliberately untouched: a result has
+ * to draw exactly as the main window draws it. */
+const RESIDUAL_CONTROLS = /[\u007f-\u009f\u2028\u2029]/g;
+
+/** A tool result safe to hand to pi's renderers.
+ *
+ * "pi neutralises results" was measured on text blocks, and for those it holds:
+ * `getTextOutput` runs them through `stripAnsi` and `sanitizeBinaryOutput`. It
+ * does not hold for the rest of the block. On a terminal that cannot draw
+ * images — tmux, screen, VS Code, Windows Terminal, which is where this pane
+ * usually runs — an image block's `mimeType` is interpolated raw into
+ * "[Image: …]", and bash's renderer interpolates `details.fullOutputPath` raw
+ * into its "Full output" row. Both were measured clearing the screen. */
+function sanitizeResult(result: NonNullable<SessionRecord["message"]>): NonNullable<SessionRecord["message"]> {
+	const content = result.content;
+	let blocks = content;
+	let changed = false;
+	if (Array.isArray(content)) {
+		blocks = content.map(block => {
+			if (typeof block === "string") {
+				const safeText = sanitizeMessageText(block);
+				if (safeText !== block) changed = true;
+				return safeText;
+			}
+			if (typeof block !== "object" || block === null) return block;
+			const source = block as { text?: unknown; mimeType?: unknown };
+			const safe: Record<string, unknown> = { ...(block as object) };
+			let touched = false;
+			if (typeof source.text === "string") {
+				const cleaned = source.text.replace(RESIDUAL_CONTROLS, "");
+				if (cleaned !== source.text) {
+					safe.text = cleaned;
+					touched = true;
+				}
+			}
+			if (typeof source.mimeType === "string") {
+				const cleaned = sanitizeLine(source.mimeType);
+				if (cleaned !== source.mimeType) {
+					safe.mimeType = cleaned;
+					touched = true;
+				}
+			}
+			if (!touched) return block;
+			changed = true;
+			return safe;
+		});
+	}
+	const details = result.details === undefined ? undefined : sanitizeArguments(result.details);
+	const detailsChanged = details !== result.details;
+	if (!changed && !detailsChanged) return result;
+	return { ...result, ...(changed ? { content: blocks } : {}), ...(detailsChanged ? { details } : {}) };
 }
 
 /** A copy of a message safe to hand to pi's components.
@@ -658,9 +745,15 @@ function sanitizeArguments(value: unknown, depth = 0): unknown {
  * The record itself is never mutated. It is the session record, shared with
  * the search index and the render cache. */
 function sanitizeMessage(message: NonNullable<SessionRecord["message"]>): NonNullable<SessionRecord["message"]> {
-	const content = message.content;
-	if (typeof content === "string") return { ...message, content: sanitizeMessageText(content) };
-	if (!Array.isArray(content)) return message;
+	// `AssistantMessageComponent` reads exactly three fields — content,
+	// stopReason, errorMessage — and prints the last one raw whenever the turn
+	// ended in an error or an abort. pi writes it from whatever the provider
+	// said, which makes it as foreign as the prose beside it.
+	const errorMessage = typeof message.errorMessage === "string" ? sanitizeMessageText(message.errorMessage) : undefined;
+	const withError = errorMessage !== undefined && errorMessage !== message.errorMessage ? { ...message, errorMessage } : message;
+	const content = withError.content;
+	if (typeof content === "string") return { ...withError, content: sanitizeMessageText(content) };
+	if (!Array.isArray(content)) return withError;
 	let changed = false;
 	const blocks = content.map(block => {
 		if (typeof block !== "object" || block === null) return block;
@@ -683,14 +776,14 @@ function sanitizeMessage(message: NonNullable<SessionRecord["message"]>): NonNul
 			}
 			if (source.arguments !== undefined) {
 				safe.arguments = sanitizeArguments(source.arguments);
-				touched = true;
+				touched ||= safe.arguments !== source.arguments;
 			}
 		}
 		if (!touched) return block;
 		changed = true;
 		return safe;
 	});
-	return changed ? { ...message, content: blocks } : message;
+	return changed ? { ...withError, content: blocks } : withError;
 }
 
 function textOfBlocks(content: unknown): string {
@@ -935,6 +1028,9 @@ function renderRecord(
 ): string[] {
 	const raw = record.message;
 	if (!raw) return [];
+	// Only these two roles draw anything; copying a tool result here would be a
+	// copy whose render is thrown away by the guard below.
+	if (raw.role !== "user" && raw.role !== "assistant") return [];
 	// Sanitized before anything reads it, so every path below — prose, machine
 	// reports, tool names, tool arguments — draws from the safe copy.
 	const message = sanitizeMessage(raw);
@@ -976,7 +1072,7 @@ function renderRecord(
 		// own instant replay and print a fabricated duration.
 		const result = resultsByCallId.get(callId);
 		// The component filters `content` without checking it is a list.
-		if (result && Array.isArray(result.content)) component.updateResult(result as never);
+		if (result && Array.isArray(result.content)) component.updateResult(sanitizeResult(result) as never);
 		component.setExpanded(expanded);
 		lines.push(...capToolLines(component.render(width), expanded, width, options.dim));
 	}
