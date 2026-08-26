@@ -844,5 +844,53 @@ await scenario("a giant seam line costs one skip, not two", root => {
 	assert.equal(tail.skippedEntries, 0, "the seam is not also billed as an unreadable entry");
 });
 
+// 22 ── Invariant 6, as a check rather than a habit. Each thing the pane says
+// is tied to a fact about its own state; this walks a reader through the states
+// and holds the claims against the facts. Three of the eleven defects the review
+// rounds found were a label that had come loose from what it described.
+await scenario("what the pane says tracks what is true", async root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 700, "p".repeat(4000));
+	const hub = hubFor(file, root, "claims", "running");
+	const state = hub as unknown as { chatScroll: number; tail?: { historyLoaded: boolean; truncatedHead: boolean; historyCapped: boolean; skippedEntries: number } };
+	try {
+		hub.render(120);
+		for (const key of ["u", "u", "u", "g", "d", "K", "G", "u", "g", "G"]) {
+			hub.handleInput(key);
+			const frame = hub.render(120).join("\n");
+			const tail = state.tail!;
+
+			// "tail paused" means the forward cursor is parked, and the label
+			// rides the indicator row, which exists only when scrolled up.
+			const paused = frame.includes("tail paused");
+			assert(!paused || tail.historyLoaded, `after ${key}: says paused while the cursor runs`);
+			if (state.chatScroll > 0) assert.equal(paused, tail.historyLoaded, `after ${key}: paused label disagrees with the cursor`);
+
+			// The count is the reader's own offset, not a number about the file.
+			const newer = /↓ (\d+) newer lines/.exec(frame)?.[1];
+			if (newer !== undefined) assert.equal(Number(newer), state.chatScroll, `after ${key}: newer-lines count is not the offset`);
+
+			// Nothing above means no claim that there is.
+			if (!tail.truncatedHead) assert(!frame.includes("earlier conversation omitted"), `after ${key}: claims omission with nothing above`);
+			// One next move, never two.
+			assert(!(frame.includes("scroll up for more") && frame.includes("y copies the path")), `after ${key}: offers both next moves`);
+			// A page is not offered once the pane has stopped giving them.
+			if (tail.historyCapped) assert(!frame.includes("scroll up for more"), `after ${key}: offers a page it will not load`);
+			// A hole is claimed only where one was made.
+			if (tail.skippedEntries === 0) assert(!/could not be read/.test(frame), `after ${key}: claims an unreadable entry with none skipped`);
+		}
+
+		// A file that goes away says so, instead of showing what it can no
+		// longer read.
+		fs.rmSync(file);
+		await sleep(TAIL_POLL_MS + 150);
+		const gone = hub.render(120).join("\n");
+		assert(gone.includes("no longer on disk"), "a vanished file is named");
+		assert(!gone.includes("MESSAGE-699"), "and its conversation stops being drawn");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
