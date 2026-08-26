@@ -1,7 +1,7 @@
 # IV-0003 — Session History Paging
 
 **Status:** implemented; gauntlet complete  
-**Review status:** design: reviewed against PR #1 (see Evidence); implementation: four adversarial gauntlets. Fourteen defects found and fixed; two findings refuted with evidence; one limitation accepted and documented; one pre-existing defect referred out (see Gauntlet).  
+**Review status:** design: reviewed against PR #1 (see Evidence); implementation: five adversarial gauntlets. Twenty defects found and fixed; two findings refuted with evidence; one limitation accepted and documented (see Gauntlet).  
 **Root:** this document  
 **Scope:** the chat pane's reach into a child's session file before the retained tail
 
@@ -438,6 +438,36 @@ reported bugs in its assertions rather than in the code — a writer model that
 abandoned half-written lines, and a claim about the search cursor that ignored
 lazy pruning. Assertions need the scrutiny their subject gets.
 
+### Round 5 — the sanitisation, reviewed
+
+The unsanitized-conversation defect was fixed here rather than deferred, so a
+round went at the fix. It read pi's component sources rather than probing the
+pane, which is why it found what four rounds of probing had not: the treatment
+covered the message body and nothing else.
+
+- **`errorMessage` reached the terminal untreated.**
+  `AssistantMessageComponent` reads three fields and prints that one raw
+  whenever a turn ended in an error or an abort. pi writes it from whatever the
+  provider said.
+- **"pi neutralises tool results" was false as stated.** It holds for their
+  text. An image block's `mimeType` is interpolated raw into `[Image: …]`
+  whenever the terminal cannot draw images — tmux, screen, VS Code, which is
+  where this pane runs — and bash's renderer does the same with
+  `details.fullOutputPath`. Both measured clearing the screen, through pi's own
+  `read` and `bash` renderers, with capabilities forced the way tmux reports
+  them. What `sanitizeBinaryOutput` keeps, a terminal still acts on: DEL, the
+  C1 range, and the Unicode separators.
+- **An own `__proto__` key in tool arguments was silently dropped** by the
+  copy — a loss rather than a leak, and mine.
+- **The copy claimed a change for every call with arguments**, so a clean tool
+  call paid a deep copy on every cache miss, and a tool result was copied
+  before the role guard discarded its render.
+
+The lesson is about the claim, not the code. "pi handles it" was measured on
+one path, generalised to a block, and written into a commit message as though
+it had been measured on all of them. The reviewer checked the source; that is
+the difference between the four rounds that missed it and the one that did not.
+
 ## Revision notes
 
 - Created from the review of PR #1.
@@ -451,8 +481,8 @@ lazy pruning. Assertions need the scrutiny their subject gets.
   made paging safe without the generation counter this document had ruled out
   but not replaced. Records too large to page are counted and named — the
   first draft skipped them silently.
-- Four gauntlets run; see above. Fourteen defects fixed, the harness grew from
-  11 scenarios to 24, and a randomized keypress fuzz now covers the sequences
+- Five gauntlets run; see above. Twenty defects fixed, the harness grew from
+  11 scenarios to 27, and a randomized keypress fuzz covers the sequences
   nobody enumerated. Every fix carries the fixture that found it.
 - The unsanitized-message-content defect round 3 surfaced is fixed here rather
   than deferred; the scope was opened for it deliberately.
