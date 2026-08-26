@@ -166,6 +166,28 @@ export class SessionTail {
 		return this.oversizedSkipped;
 	}
 
+	/** Whether `offset` is the first byte of a line — byte zero, or preceded by
+	 * a newline. One byte, read once per attachment. A read that fails answers
+	 * "no", which keeps the old behaviour of treating the first line as a
+	 * fragment: dropping half a record is a smaller wrong than splicing one. */
+	private startsLine(offset: number): boolean {
+		if (offset <= 0) return true;
+		let fd: number;
+		try {
+			fd = fs.openSync(this.filePath, "r");
+		} catch {
+			return false;
+		}
+		try {
+			const byte = Buffer.alloc(1);
+			return fs.readSync(fd, byte, 0, 1, offset - 1) === 1 && byte[0] === 0x0a;
+		} catch {
+			return false;
+		} finally {
+			closeQuietly(fd);
+		}
+	}
+
 	/** Whether the bytes immediately before the offset are still the ones this
 	 * reader consumed. Cheap — one short read per poll. */
 	private anchorHolds(): boolean {
@@ -220,8 +242,12 @@ export class SessionTail {
 			const midFile = stat.size > MAX_TAIL_BYTES;
 			this.offset = midFile ? stat.size - MAX_TAIL_BYTES : 0;
 			this.headOffset = this.offset;
-			// A mid-file start lands mid-line; the first newline is the seam.
-			this.skipFirstLine = midFile;
+			// A mid-file start usually lands inside a line, and that half-record
+			// is the seam to drop. It can also land exactly ON a line start —
+			// the window is a count of bytes, not of records — and then there is
+			// no fragment to drop, only a whole message that would be thrown
+			// away for being first. One byte says which.
+			this.skipFirstLine = midFile && !this.startsLine(this.offset);
 			this.anchor = Buffer.alloc(0);
 			this.started = true;
 		}

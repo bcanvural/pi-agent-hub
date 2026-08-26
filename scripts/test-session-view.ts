@@ -892,5 +892,115 @@ await scenario("what the pane says tracks what is true", async root => {
 	}
 });
 
+// 23 ── The attach window is a count of bytes, not of records, so it can land
+// exactly on a line start. There is no fragment to drop then, only a whole
+// message that would be thrown away for being first.
+await scenario("a record starting exactly on the attach boundary is kept", root => {
+	const file = path.join(root, "session.jsonl");
+	const MAX = 4 * 1024 * 1024;
+	// ~12 KB records, so the window holds well under the 400-record cap and the
+	// only thing that could remove the boundary record is the seam skip.
+	const seam = JSON.stringify({ type: "message", message: { role: "user", content: "MESSAGE-9999" }, padding: "s".repeat(12_000) });
+	const window: string[] = [seam];
+	let bytes = Buffer.byteLength(seam) + 1;
+	for (let index = 0; ; index++) {
+		const line = message(index, "t".repeat(12_000));
+		const length = Buffer.byteLength(line) + 1;
+		if (bytes + length > MAX) break;
+		window.push(line);
+		bytes += length;
+	}
+	// Grow one filler record until the window is exactly MAX bytes, so the
+	// attach offset lands precisely on the seam record's first byte.
+	let shortfall = MAX - bytes;
+	let padding = Math.max(0, shortfall - Buffer.byteLength(message(8888)) - 1);
+	for (let attempt = 0; attempt < 8 && shortfall > 0; attempt++) {
+		const filler = message(8888, "z".repeat(padding));
+		const length = Buffer.byteLength(filler) + 1;
+		if (length === shortfall) {
+			window.push(filler);
+			shortfall = 0;
+			break;
+		}
+		padding += shortfall - length;
+	}
+	assert.equal(shortfall, 0, "fixture must size the window to the byte");
+
+	const head = [JSON.stringify({ type: "session-info", id: "aligned" })];
+	for (let index = 0; index < 40; index++) head.push(message(index, "h".repeat(2000)));
+	const headBytes = Buffer.byteLength(`${head.join("\n")}\n`);
+	fs.writeFileSync(file, `${head.join("\n")}\n${window.join("\n")}\n`);
+	assert.equal(fs.statSync(file).size - MAX, headBytes, "the attach offset must be exactly the seam record's first byte");
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	assert(tail.records.length < 400, "the cap must not be what trims here");
+	assert.equal(String(tail.records[0]?.message?.content), "MESSAGE-9999", "the record at the boundary is a record, not a fragment");
+});
+
+// 24 ── Invariant 6 names this one: a notice about run A must never display
+// under run B. Notices default to a global slot that every run falls back to,
+// so an unkeyed search notice follows the reader to whatever they select next.
+// And "no match" is a claim about a conversation the pane may only partly hold.
+await scenario("search notices belong to their conversation, and say what they know", async root => {
+	for (const name of ["alpha", "beta"]) {
+		const runFile = path.join(root, `${name}.jsonl`);
+		writeSession(runFile, 20);
+		const runDir = path.join(asyncRunsRoot(), name);
+		fs.mkdirSync(runDir, { recursive: true });
+		fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+			runId: name,
+			state: "complete",
+			cwd: root,
+			startedAt: name === "alpha" ? 2000 : 1000,
+			steps: [{ agent: name, status: "complete", sessionFile: runFile }],
+		}));
+	}
+	const hub = new AgentHubComponent(
+		{ terminal: { rows: 40 }, requestRender: () => {} } as never,
+		{ fg: (_color: string, text: string) => text, bold: (text: string) => text } as never,
+		{ on: () => () => {}, emit: () => {} } as never,
+		() => {},
+		root,
+	);
+	try {
+		hub.handleInput("f");
+		hub.render(120);
+		hub.handleInput("/");
+		hub.handleInput("MESSAGE-5");
+		hub.handleInput("\r");
+		assert(/match \d+\/\d+/.test(hub.render(120).join("\n")), "the search reports where it landed");
+		hub.handleInput("j");
+		assert(!/match \d+\/\d+|no match for/.test(hub.render(120).join("\n")), "and that report does not follow to the next run");
+	} finally {
+		hub.dispose();
+	}
+
+	// A truncated conversation can only answer for the part it holds.
+	const long = path.join(root, "long.jsonl");
+	const lines = [JSON.stringify({ type: "session-info", id: "long" }), JSON.stringify({ type: "message", message: { role: "user", content: "MESSAGE-0 TARGETWORD" } })];
+	for (let index = 1; index < 700; index++) lines.push(message(index, "p".repeat(9000)));
+	fs.writeFileSync(long, `${lines.join("\n")}\n`);
+	const deep = hubFor(long, root, "long");
+	try {
+		deep.render(120);
+		deep.handleInput("/");
+		deep.handleInput("TARGETWORD");
+		deep.handleInput("\r");
+		const frame = deep.render(120).join("\n");
+		assert(frame.includes("in what is loaded"), "a flat no would be a claim about history it never read");
+
+		fs.rmSync(long);
+		await sleep(TAIL_POLL_MS + 150);
+		deep.render(120);
+		deep.handleInput("/");
+		deep.handleInput("ANYTHING");
+		deep.handleInput("\r");
+		assert(deep.render(120).join("\n").includes("the session file is gone"), "and a file it cannot read answers with that, not with no-match");
+	} finally {
+		deep.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);

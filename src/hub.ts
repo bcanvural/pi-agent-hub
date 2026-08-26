@@ -1351,12 +1351,28 @@ export class AgentHubComponent {
 
 	// ── search ──────────────────────────────────────────────────────────────
 
+	/** The conversation a search notice belongs to. Notices default to a global
+	 * slot that `visibleNotice` falls back to for every run, so an unkeyed one
+	 * follows the reader to the next agent they select — which is the thing
+	 * invariant 6 forbids by name. */
+	private searchNoticeKey(): string | undefined {
+		const row = this.selectedRow();
+		return row ? this.conversationKey(row) : undefined;
+	}
+
 	private runSearch(query: string): void {
 		this.searchQuery = query;
 		this.searchMatches = this.collectMatches(query);
 		this.searchCursor = -1;
 		if (this.searchMatches.length === 0) {
-			if (this.tail && query) this.setNotice(`no match for "${query}"`, "info");
+			if (!this.tail || !query) return;
+			const key = this.searchNoticeKey();
+			// "No match" is a claim about the conversation. The pane can only
+			// make it about the part it has: with a file it cannot read, or
+			// history it has not loaded, the honest answer is narrower.
+			if (!this.tail.fileExists) this.setNotice("cannot search — the session file is gone", "info", key);
+			else if (this.tail.truncatedHead) this.setNotice(`no match for "${query}" in what is loaded · g loads more`, "info", key);
+			else this.setNotice(`no match for "${query}"`, "info", key);
 			return;
 		}
 		this.jumpToMatch(this.searchMatches.length - 1);
@@ -1424,7 +1440,7 @@ export class AgentHubComponent {
 		}
 		if (this.searchMatches.length === 0) {
 			this.searchCursor = -1;
-			this.setNotice("match no longer retained", "info");
+			this.setNotice("match no longer retained", "info", this.searchNoticeKey());
 			return false;
 		}
 		return true;
@@ -1473,7 +1489,7 @@ export class AgentHubComponent {
 		}
 		this.follow = this.chatScroll === 0;
 		this.chatMemo = undefined;
-		this.setNotice(`match ${this.searchCursor + 1}/${this.searchMatches.length} · n older · N newer`, "info");
+		this.setNotice(`match ${this.searchCursor + 1}/${this.searchMatches.length} · n older · N newer`, "info", this.searchNoticeKey());
 	}
 
 	// ── input ───────────────────────────────────────────────────────────────
