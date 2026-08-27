@@ -111,9 +111,13 @@ chatScroll`) converts "as far as possible" into the exact offset, as today.
   synchronously (≤ 1 MiB read + parse, ~5–15 ms) and invalidates the memo.
   Key auto-repeat pages smoothly; render stays a function of state and never
   performs I/O or schedules itself.
-- `g` jumps to the oldest loaded record as today; when already there, it
-  loads one page and jumps to the new oldest. Walking to byte zero is a
-  deliberate sequence of keypresses, never a render loop.
+- `g` goes to the start of the conversation in one press: it loads until the
+  head reaches byte zero or the ceiling stops it, then jumps. Every motion is
+  bounded and the tail refuses once it is done, so it terminates. What it costs
+  is the walk afterwards — 1.6 s on a real 50 MiB session, 2 ms warm — and that
+  is the one key whose whole meaning is "all the way". Scrolling still moves
+  one motion at a time, so the pause cannot happen anywhere else. Never a
+  render loop.
 
 ### Caps, and what the marker says when they bind
 

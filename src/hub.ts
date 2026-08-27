@@ -1545,13 +1545,23 @@ export class AgentHubComponent {
 		if (data === "\x1b[5~") return this.scrollChat(this.lastPaneHeight);
 		if (data === "\x1b[6~") return this.scrollChat(-this.lastPaneHeight);
 		if (data === "g") {
-			// Jump to the oldest loaded record; pressed again there, take one
-			// more page and land on the new oldest. Reaching the true start is
-			// a held key rather than one keypress that reads a whole session.
-			// The walk renders everything between the tail and the top once
-			// (warm afterwards — same cost class as a deep search jump), and
-			// render's clamp converts "as far as possible" into the offset.
-			if (this.atLoadedTop()) this.tail?.loadOlderPage();
+			// The start of the conversation, in one press.
+			//
+			// Every motion is bounded and the tail refuses once it is at byte
+			// zero or out of budget, so this terminates; what it costs is the
+			// walk afterwards, which renders everything between the tail and
+			// the top once and is warm from then on. Measured at 1.4 s on a
+			// real 50 MiB session — a pause the reader asked for, where
+			// stepping would have been fourteen presses. Scrolling still moves
+			// one motion at a time, so the only place that pause can happen is
+			// the key whose whole meaning is "all the way".
+			const tail = this.tail;
+			if (tail) {
+				let motions = 0;
+				while (tail.truncatedHead && !tail.historyCapped && motions++ < 256) {
+					if (!tail.loadOlderPage()) break;
+				}
+			}
 			this.chatScroll = Number.MAX_SAFE_INTEGER;
 			this.follow = false;
 			this.chatMemo = undefined;

@@ -32,10 +32,11 @@ hierarchy tree displaying workflow steps and subagent parentage. The strip names
 the scope and view in force.
 
 The chat pane opens on the newest 4 MiB / 400 records of a child's session.
-Scrolling up past that boundary reads one older page per keypress, and `g`
-lands on the oldest record loaded so far — press it again to take another page.
-The pane goes back 8 pages or 1600 records, whichever comes first, and then
-says so: past that, `y` copies the session path and pi opens the whole thing.
+Scrolling up past that boundary reads older pages as it needs them, and `g`
+goes to the very start in one press — on a 50 MiB session that is about a
+second, and instant afterwards. The pane holds 1600 records of history, and
+where a conversation is longer than that it says so: `y` copies the session
+path and pi opens the whole thing.
 Returning to the live tail — `G`, or simply scrolling back down — hands the
 pages back, so nothing accumulates behind you. While you are reading history
 the pane stops consuming the child's new output and says `tail paused`; `G`
@@ -70,7 +71,7 @@ counting, and per conversation (a child's own spend, not its grandchildren's).
 | `↑`/`↓` or `j`/`k` | select a run |
 | `J`/`K`, `PgUp`/`PgDn` | scroll the conversation |
 | `u`/`d` | half-page up / down |
-| `g` / `G` | oldest loaded record, then a page further back / the live tail |
+| `g` / `G` | the start of the conversation / back to the live tail |
 | `t` | toggle flat list ↔ hierarchy tree view |
 | `s` / `enter` | message the run — steers it live, or resumes a finished one |
 | `i` | interrupt (graceful, resumable) |

@@ -347,31 +347,47 @@ await scenario("a rewrite under loaded history reattaches instead of splicing", 
 });
 
 // 8 ── g steps: to the oldest loaded record, then one page per press.
-await scenario("g lands on the oldest loaded record, then takes a page at a time", root => {
+await scenario("g reaches the true start of the conversation in one press", root => {
 	const file = path.join(root, "session.jsonl");
 	writeSession(file, 700, "p".repeat(8500));
-	const hub = hubFor(file, root, "g-steps");
+	const hub = hubFor(file, root, "g-start");
+	try {
+		hub.render(120);
+		assert(renderedIds(hub.render(120).join("\n")).includes(699), "the pane opens on the tail");
+
+		hub.handleInput("g");
+		const frame = hub.render(120).join("\n");
+		assert(renderedIds(frame).includes(0), "one press reaches the first record the child wrote");
+		assert(!frame.includes("earlier conversation omitted"), "and stops claiming there is more above");
+		assert.equal((hub as unknown as { tail?: { truncatedHead: boolean } }).tail?.truncatedHead, false);
+
+		// Pressing it again at the start is a no-op, not another read.
+		hub.handleInput("g");
+		assert(renderedIds(hub.render(120).join("\n")).includes(0), "and again changes nothing");
+
+		hub.handleInput("G");
+		assert(renderedIds(hub.render(120).join("\n")).includes(699), "G still returns to the tail");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 8b ── A session past what the pane will hold: g goes as far as it goes and
+// then says so, rather than pressing on or pretending it arrived.
+await scenario("g stops at the ceiling and says where the rest is", root => {
+	const file = path.join(root, "session.jsonl");
+	writeSession(file, 12_000);
+	const hub = hubFor(file, root, "g-capped");
 	try {
 		hub.render(120);
 		hub.handleInput("g");
-		const first = renderedIds(hub.render(120).join("\n"));
-		assert(first.includes(300), "the first g reaches the oldest record the attach window held");
-		assert(hub.render(120).join("\n").includes("scroll up for more"), "and offers the rest");
-
-		hub.handleInput("g");
-		const second = renderedIds(hub.render(120).join("\n"));
-		assert(second[0]! < 300, "the second g takes a page and lands on its oldest record");
-
-		let presses = 2;
-		while (presses < 20 && !hub.render(120).join("\n").includes("MESSAGE-0 ")) {
-			const frame = hub.render(120).join("\n");
-			if (renderedIds(frame).includes(0)) break;
-			hub.handleInput("g");
-			presses++;
-		}
 		const frame = hub.render(120).join("\n");
-		assert(renderedIds(frame).includes(0), `g reaches the true start (${presses} presses)`);
-		assert(!frame.includes("earlier conversation omitted"), "and stops claiming there is more above");
+		const tail = (hub as unknown as { tail?: { historyCapped: boolean; truncatedHead: boolean; records: unknown[] } }).tail!;
+		assert(tail.historyCapped, "12000 records is past what the pane holds");
+		assert(tail.truncatedHead, "so there is still conversation above");
+		assert(tail.records.length <= 400 + 1600, "and the resident set stayed inside its ceiling");
+		assert(frame.includes("y copies the path"), "the pane says where the rest can be read");
+		assert(!frame.includes("scroll up for more"), "and does not offer a page it will not load");
 	} finally {
 		hub.dispose();
 	}
