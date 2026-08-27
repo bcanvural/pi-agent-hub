@@ -117,15 +117,27 @@ chatScroll`) converts "as far as possible" into the exact offset, as today.
 
 ### Caps, and what the marker says when they bind
 
-- `HISTORY_PAGE_BYTES = 1 MiB`
-- `MAX_HISTORY_PAGES = 8` (≈ 8 MiB of history beyond the 4 MiB tail)
-- `MAX_HISTORY_RECORDS = 1600` (binds first on tiny-record sessions; with the
-  400-record attach window the resident set tops out at 2000)
+- `HISTORY_PAGE_BYTES = 1 MiB` — one read
+- `MAX_HISTORY_RECORDS = 1600` — how far back a reader may go
+- `HISTORY_STEP_BYTES = 8 MiB` — the most one motion reads looking for records
+- `MAX_HISTORY_BYTES = 64 MiB` — the most one attachment ever reads backwards
 
-Rationale: the ceiling is the walk, not the bytes. A search jump renders every
-record between the viewport and the tail; 2000 measured 2 ms cold on markdown
-and tool-result records and 0 ms warm, and heavier records cost more. Tune the
-two constants together; they are the only knobs.
+**Reach is counted in records, never in reads.** The ceiling is the walk:
+reaching the oldest loaded record renders everything between it and the tail,
+measured across the largest real sessions on this machine at 0.32, 0.67 and
+1.41 ms per record. Bytes bound the I/O of one keypress and of one attachment;
+they do not decide how far back a reader may go.
+
+Counting reads was the first design and it quietly punished the sessions this
+exists for. A page landing inside a record larger than itself yields nothing and
+still spent budget: on a real 50 MiB session six of eight reads returned no
+records, so the reader got 69 records of history instead of the 1600 allowed.
+With reach counted in records the same session gives 922 — its whole
+conversation — in 14 keypresses, worst keypress 435 ms, worst single read 9 ms.
+
+A motion reads until it has records to show rather than stopping after one read,
+because crossing a large record takes several and a reader should not be handed
+a keypress that did nothing.
 
 The top marker is assembled from what is actually true, in one row: that the
 conversation continues above (`earlier conversation omitted`), that a record

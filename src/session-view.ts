@@ -28,11 +28,30 @@ const MAX_RECORDS = 400;
 const HISTORY_PAGE_BYTES = 1024 * 1024;
 
 /** How far back the pane goes before it hands off to pi (`y` copies the path).
- * The ceiling is not memory, it is the walk: a search jump renders every record
- * between the viewport and the tail, at roughly a millisecond each on a real
- * session, and that cost is paid on the host's event loop. */
-const MAX_HISTORY_PAGES = 8;
+ *
+ * The ceiling is the walk, not the bytes: reaching the oldest loaded record
+ * renders everything between it and the tail, measured at 0.3–1.4 ms per
+ * record across the largest real sessions on this machine, on the host's event
+ * loop. So the reach is counted in RECORDS.
+ *
+ * It used to be counted in page reads, which quietly punished the sessions the
+ * feature exists for. A page that lands inside a record larger than itself
+ * yields nothing and still spent budget: on a real 50 MiB session six of eight
+ * pages returned no records at all, so the reader got 69 records of history
+ * instead of the 1600 the record ceiling allows. Bytes bound the I/O of one
+ * keypress and the total a single attachment will read; neither decides how
+ * far back a reader may go. */
 const MAX_HISTORY_RECORDS = 1600;
+
+/** The most one user motion will read looking for its next records. At roughly
+ * a millisecond per page this is a few milliseconds of I/O, so a keypress that
+ * has to cross a large record still answers immediately. */
+const HISTORY_STEP_BYTES = 8 * 1024 * 1024;
+
+/** The most one attachment will ever read backwards. Without it, a session
+ * that is one enormous record would let a reader press for ever and never be
+ * told that this is as far as the pane goes. */
+const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 
 /** How much of the consumed tail is remembered to detect a rewrite. */
 const ANCHOR_BYTES = 64;
@@ -101,6 +120,7 @@ export class SessionTail {
 	private readonly recordOffsets: number[] = [];
 	private historyPages = 0;
 	private historyRecords = 0;
+	private historyBytes = 0;
 	/** Set when a page landed inside a line longer than a page. Such a line is
 	 * skipped whole rather than joined across pages: joining means holding a
 	 * buffer whose size is chosen by another process, and a line that large is
@@ -155,7 +175,7 @@ export class SessionTail {
 	 * stuck — the file is whole on disk and `y` hands it to pi — but the pane
 	 * must say which of the two "there is more above" states it is in. */
 	get historyCapped(): boolean {
-		return this.truncatedHead && (this.historyPages >= MAX_HISTORY_PAGES || this.historyRecords >= MAX_HISTORY_RECORDS);
+		return this.truncatedHead && (this.historyBytes >= MAX_HISTORY_BYTES || this.historyRecords >= MAX_HISTORY_RECORDS);
 	}
 
 	/** Lines the backward pages could not parse: longer than a page, or running
@@ -236,6 +256,7 @@ export class SessionTail {
 			this.recordOffsets.length = 0;
 			this.historyPages = 0;
 			this.historyRecords = 0;
+			this.historyBytes = 0;
 			this.skippingOversized = false;
 			this.oversizedSkipped = 0;
 			this.leftover = Buffer.alloc(0);
@@ -397,7 +418,35 @@ export class SessionTail {
 	 * Called once per user motion, never from render: a page is a synchronous
 	 * read and parse on the same event loop that serves the user's own
 	 * conversation, and a keypress is the only thing that should schedule one. */
+	/** Read backwards until this motion has records to show, or until it runs
+	 * out of budget, or until there is nothing left above.
+	 *
+	 * A single page can legitimately yield nothing: a record larger than a page
+	 * takes several reads to cross. Stopping there hands the reader a keypress
+	 * that did nothing and, when pages were the budget, spent their reach on
+	 * silence. The loop is what makes one motion mean one step of history. */
 	loadOlderPage(): boolean {
+		if (!this.started || !this.fileExists) return false;
+		if (this.headOffset <= 0 || this.historyCapped) return false;
+		const startedWith = this.records.length;
+		const budgetFrom = this.historyBytes;
+		let moved = false;
+		while (true) {
+			const before = this.records.length;
+			const stepped = this.readOlderPage();
+			if (!stepped) return moved;
+			moved = true;
+			// Anything that reattached or ran out ends the motion; so does the
+			// first read that actually produced conversation.
+			if (!this.started || this.headOffset <= 0 || this.historyCapped) break;
+			if (this.records.length > before) break;
+			if (this.historyBytes - budgetFrom >= HISTORY_STEP_BYTES) break;
+		}
+		return moved || this.records.length !== startedWith;
+	}
+
+	/** One bounded read of the bytes before the head. */
+	private readOlderPage(): boolean {
 		if (!this.started || !this.fileExists) return false;
 		if (this.headOffset <= 0 || this.historyCapped) return false;
 		let stat: fs.Stats;
@@ -441,6 +490,7 @@ export class SessionTail {
 			closeQuietly(fd);
 		}
 		this.historyPages++;
+		this.historyBytes += end - start;
 
 		if (this.skippingOversized) {
 			// Still inside the long line. Its beginning is this page's last
@@ -531,6 +581,7 @@ export class SessionTail {
 		if (this.historyPages === 0) return false;
 		this.historyPages = 0;
 		this.historyRecords = 0;
+		this.historyBytes = 0;
 		this.skippingOversized = false;
 		// The hole belonged to the pages, so it goes back with them. Left set,
 		// it would report a record missing from a tail window that has none

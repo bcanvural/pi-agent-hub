@@ -226,7 +226,7 @@ await scenario("paging stops at the record ceiling and hands off to pi", root =>
 	assert(tail.truncatedHead, "and it still knows there is more above");
 	assert(tail.records.length <= 400 + 1600, "the resident set stays inside its ceiling");
 	assert.equal(tail.loadOlderPage(), false, "a capped pager does no more reads");
-	assert(pages <= 8, "the page budget is a budget");
+	assert(pages <= 4, `tiny records fill the record ceiling almost at once (took ${pages})`);
 
 	// Contiguity holds for what IS loaded: the cap trims a page's oldest
 	// records, it does not sample them.
@@ -1146,6 +1146,47 @@ await scenario("an argument named __proto__ survives being sanitized", root => {
 	const drawn = buildChatWindow(tail, 110, { ...renderOptions(root, 600), expandedTools: true }).lines.join("\n");
 	assert(drawn.includes("normal"), "the ordinary key renders");
 	assert(drawn.includes("KEPT"), "and so does the one named __proto__");
+});
+
+// 28 ── Reach is counted in records, not in reads. A record larger than a page
+// takes several reads to cross, and each of those yields nothing; when reads
+// were the budget, they spent it on silence. On a real 50 MiB session six of
+// eight reads returned no records and the reader got 69 records of history
+// instead of the 1600 the ceiling allows — worst on exactly the sessions this
+// exists for.
+await scenario("records larger than a page do not spend the reader's reach", root => {
+	const file = path.join(root, "session.jsonl");
+	// Ordinary conversation with multi-megabyte tool output between chunks, so
+	// crossing it takes reads that produce nothing.
+	const lines = [JSON.stringify({ type: "session-info", id: "heavy" })];
+	let id = 0;
+	for (let block = 0; block < 12; block++) {
+		for (let n = 0; n < 40; n++, id++) lines.push(message(id));
+		lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `big-${block}`, content: [{ type: "text", text: "X".repeat(2_600_000) }] } }));
+	}
+	for (let n = 0; n < 420; n++, id++) lines.push(message(id));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+	assert(fs.statSync(file).size > 25 * 1024 * 1024, "fixture must be big enough to need many reads");
+
+	const tail = new SessionTail(file);
+	tail.poll();
+	const attached = tail.records.length;
+
+	let motions = 0;
+	let worst = 0;
+	while (tail.truncatedHead && !tail.historyCapped) {
+		assert(motions++ < 80, "paging must converge");
+		const started = process.hrtime.bigint();
+		assert(tail.loadOlderPage(), "a motion that is neither capped nor at the start must move something");
+		worst = Math.max(worst, Number(process.hrtime.bigint() - started) / 1_000_000);
+	}
+
+	const gained = tail.records.length - attached;
+	assert(gained > 400, `history has to survive the big records (gained ${gained})`);
+	// One motion stays a keypress: it reads until it has something to show,
+	// bounded, rather than handing back a press that did nothing.
+	assert(worst < 250, `one motion must stay responsive (worst ${worst.toFixed(0)} ms)`);
+	assertRange(ids(tail), ids(tail)[0]!, ids(tail).at(-1)!, "and what it loaded is one unbroken run");
 });
 
 fs.rmSync(SANDBOX, { recursive: true, force: true });
