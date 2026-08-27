@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import assert from "node:assert";
 
-import { scanRuns, rowKey, compareRunRows, type RunRow, type ScanCache } from "../src/runs.ts";
+import { scanRuns, rowKey, compareRunRows, isStale, isWorking, type RunRow, type ScanCache } from "../src/runs.ts";
 import { UsageMeter } from "../src/usage.ts";
 import { getUsageCostBreakdown } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/usage-totals.js";
 
@@ -323,6 +323,45 @@ import { writeControlRequest, writeSteerRequestFile } from "../src/control-files
 	const interruptContent = JSON.parse(fs.readFileSync(path.join(root, "control", "interrupt.json"), "utf8"));
 	assert.strictEqual(interruptContent.targetIndex, 0, "writeControlRequest must serialize targetIndex: 0");
 	console.log("✓ Test 8 passed: Fallback control inboxes serialize stepIndex 0 precisely");
+}
+
+// 9. A step upstream calls "stopping" is winding down, not wound down
+{
+	console.log("\n[Test 9] A stopping step is still working, and wears its own word");
+	const root = makeTmpDir();
+	const session = path.join(root, "child-session.jsonl");
+	fs.writeFileSync(session, `${JSON.stringify({ type: "message", message: { role: "user", content: "hi" } })}\n`);
+	const now = Date.now();
+	const cases: Array<[string, string]> = [["a-stopping", "stopping"], ["b-running", "running"], ["c-done", "completed"]];
+	for (const [name, status] of cases) {
+		const dir = path.join(root, name);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({
+			runId: name,
+			state: "running",
+			cwd: root,
+			startedAt: now,
+			lastUpdate: now,
+			steps: [{ agent: name, status, sessionFile: session, lastActivityAt: now }],
+		}));
+	}
+
+	const scan = scanRuns(root, new Map(), now);
+	const stopping = scan.kept.find(r => r.agent === "a-stopping");
+	assert(stopping, "a stopping child must appear in the roster");
+	// Upstream added this status in 0.47+; before it was mapped it normalised
+	// to "unknown", so the row said nothing useful about a child the operator
+	// had just asked to stop.
+	assert.strictEqual(stopping.state, "stopping", "and wear upstream's own word for what it is doing");
+	assert(isWorking(stopping.state), "it has not finished, so the pane must not offer to revive it");
+	assert(!isStale(stopping, now), "a fresh beat still counts while it winds down");
+
+	// Everything that asks "is this one still going" has to give one answer:
+	// with the session file gone, a live beat is what keeps a row.
+	fs.rmSync(session);
+	const pruned = scanRuns(root, new Map(), now);
+	assert(pruned.kept.some(r => r.agent === "a-stopping"), "a stopping child with a live beat survives a pruned session file, as a running one does");
+	console.log("✓ Test 9 passed: stopping is a working state with its own label");
 }
 
 console.log("\n=== ALL DIRECT ASSERTIONS PASSED ===");

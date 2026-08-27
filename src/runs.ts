@@ -11,7 +11,7 @@ import * as path from "node:path";
 /** What a row IS, in one vocabulary. Upstream spells the same outcome two
  * ways depending on where it is written ("complete" at run level, "completed"
  * on a step), and only steps carry "pending"/"rejected". */
-export type RowState = "pending" | "running" | "complete" | "failed" | "stopped" | "paused" | "rejected" | "unknown";
+export type RowState = "pending" | "running" | "stopping" | "complete" | "failed" | "stopped" | "paused" | "rejected" | "unknown";
 
 const ROW_STATES: Record<string, RowState> = {
 	pending: "pending",
@@ -20,6 +20,7 @@ const ROW_STATES: Record<string, RowState> = {
 	complete: "complete",
 	completed: "complete",
 	failed: "failed",
+	stopping: "stopping",
 	stopped: "stopped",
 	paused: "paused",
 	rejected: "rejected",
@@ -28,6 +29,18 @@ const ROW_STATES: Record<string, RowState> = {
 /** Run-level states that mean the run record is over. A step still reporting
  * "running" under one of these is not finished — it is detached (see below). */
 const RUN_OVER = new Set<RowState>(["complete", "failed", "stopped", "rejected"]);
+
+/** States where the child is still executing. "stopping" is upstream's word
+ * for a run that has been asked to stop and has not finished doing it — it is
+ * winding down, not wound down, so a heartbeat still means something and the
+ * pane must not offer to revive it. Everything that asks "is this one still
+ * going" reads this set, or a row ends up over in one place and alive in
+ * another. */
+const WORKING = new Set<RowState>(["running", "stopping"]);
+
+export function isWorking(state: RowState): boolean {
+	return WORKING.has(state);
+}
 
 /** `hasOwn` is load-bearing: a plain object literal answers for its prototype
  * too, so a step whose status reads "constructor" or "toString" returned a
@@ -158,7 +171,7 @@ export function lastBeat(row: RunRow, now: number): number {
 }
 
 export function isStale(row: RunRow, now: number): boolean {
-	return row.state === "running" && now - lastBeat(row, now) > STALE_RUNNING_MS;
+	return WORKING.has(row.state) && now - lastBeat(row, now) > STALE_RUNNING_MS;
 }
 
 /** The temp scope the foreign extension namespaces its artifacts under,
@@ -488,7 +501,7 @@ export function scanRuns(root: string, cache: ScanCache, now = Date.now()): Scan
 	// `lastUpdate` and staleness read the step's, a row this module's own rule
 	// called fresh could be dropped from the scan entirely — no label, glyph or
 	// counter downstream can rescue a row that never arrives.
-	const kept = linked.filter(row => row.sessionFileExists || (row.state === "running" && now - lastBeat(row, now) < STALE_RUNNING_MS));
+	const kept = linked.filter(row => row.sessionFileExists || (WORKING.has(row.state) && now - lastBeat(row, now) < STALE_RUNNING_MS));
 	// Stable roster order is creation order, newest first. Sorting by lastBeat
 	// made a row jump every time a different child emitted output, which turned
 	// a multi-agent list into a moving target and changed the meaning of j/k.

@@ -17,7 +17,7 @@ import { truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui"
 import { findAck, readCapability, runnerReachable, steerInboxClosed, writeControlRequest, writeSteerRequestFile } from "./control-files.ts";
 import { readOutputTail, sanitizeLine, type OutputTail } from "./output-tail.ts";
 import { formatCost, formatTokens, UsageMeter } from "./usage.ts";
-import { asyncRunsRoot, compareRunRows, isStale, lastBeat, MAX_ROWS, rowKey, scanRuns, type RunRow, type ScanCache, type ScanResult } from "./runs.ts";
+import { asyncRunsRoot, compareRunRows, isStale, isWorking, lastBeat, MAX_ROWS, rowKey, scanRuns, type RunRow, type ScanCache, type ScanResult } from "./runs.ts";
 import { askTimeoutMs, readSupervisorWait, supervisorChannels, waitExpired, type SupervisorChannel, type SupervisorWait } from "./supervisor-channel.ts";
 import { SubagentsRpc, type FleetSnapshot, type RpcEvents } from "./rpc.ts";
 import { DEFAULT_SIZE } from "./settings.ts";
@@ -443,7 +443,7 @@ export class AgentHubComponent {
 		// row made every caller responsible for re-checking `state` first, and
 		// the one that forgot — the strip — headlined "⟳ 7 running" one column
 		// away from six ✓/✗ glyphs.
-		if (row.state !== "running") return "ended";
+		if (!isWorking(row.state)) return "ended";
 		const wait = this.waitFor(row);
 		// Upstream's own flag is how a blocking `intercom ask` — to the
 		// orchestrator OR to a sibling — becomes visible at all: it is set the
