@@ -9,6 +9,17 @@ borrow — this is built on files.
 
 ## Why it can exist at all
 
+> **Re-verified against 0.58.0** (2026-08-27, the version now installed). The
+> version numbers below record when each fact was first established by probing
+> 0.46.0 live; every surface this repo reads was diffed 0.46.0 → 0.58.0 and is
+> unchanged: the artifact root, all 26 `status.json` fields the hub reads, the
+> `subagents:rpc:v1:*` bridge and its events, the `control/` inbox with its
+> 20-entry bound and its steer/interrupt/stop kinds, and the
+> `supervisor-channels/requests|replies` layout. One difference mattered — a
+> step status `stopping` that did not exist in 0.46 — and it is handled (see
+> `isWorking` in `runs.ts`). Nothing here has been re-probed live against a
+> running 0.58 child; that is still worth doing.
+
 Two facts, both verified **live** on this machine against the installed
 `pi-subagents` (0.46.0), carry the whole design:
 

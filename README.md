@@ -47,7 +47,7 @@ catches up in one step.
 - [pi](https://github.com/earendil-works/pi) ≥ 0.83 (developed against 0.84.x)
 - [pi-subagents](https://github.com/nicobailon/pi-subagents) installed in the
   same pi — the hub speaks its versioned `v1` RPC and reads its run artifacts.
-  Developed and verified against **0.46.x**; the protocol is capability-gated,
+  Developed against 0.46.x and running against **0.58.x**; the protocol is capability-gated,
   and without the extension the hub still browses whatever artifacts exist,
   view-only.
 
