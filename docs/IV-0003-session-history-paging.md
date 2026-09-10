@@ -99,6 +99,14 @@ mean two different things depending on hidden state.
 
 ### One scroll model: bottom-relative
 
+**Superseded in part by [IV-0004](IV-0004-content-anchored-scroll.md).** The
+one-builder half stands; the position half does not. A distance from the
+bottom is moved by every append, so a reader who pressed `g` on a fully
+resident session watched the first record slide out the top (measured there).
+Position becomes a record plus a line within it, resolved to a bottom offset
+per frame; the builder, the newest-first walk, and the clamp below are
+unchanged.
+
 `chatScroll` stays "lines up from the newest". There is no top-anchored mode
 and no second window builder. Loading a page makes the walk go further; the
 existing render clamp (`maxScroll = atOldest ? linesKnown - viewHeight :
@@ -283,7 +291,10 @@ later it is 400 records with `truncatedHead` true again.
 
 ## Non-goals
 
-- A top-anchored scroll mode or a second window builder.
+- A top-anchored scroll mode or a second window builder. (The builder half
+  stands. The position half is revisited in
+  [IV-0004](IV-0004-content-anchored-scroll.md): the non-goal was PR #1's
+  second builder, not holding a reader's place by record.)
 - Reaching byte zero from one keypress; paging driven from `render`.
 - Keeping history resident after the reader returns to the tail; any
   residency budget beyond the caps above; eviction of newest records.
