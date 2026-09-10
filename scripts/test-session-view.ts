@@ -868,7 +868,7 @@ await scenario("what the pane says tracks what is true", async root => {
 	const file = path.join(root, "session.jsonl");
 	writeSession(file, 700, "p".repeat(4000));
 	const hub = hubFor(file, root, "claims", "running");
-	const state = hub as unknown as { chatScroll: number; tail?: { historyLoaded: boolean; truncatedHead: boolean; historyCapped: boolean; skippedEntries: number } };
+	const state = hub as unknown as { lastScroll: number; tail?: { historyLoaded: boolean; truncatedHead: boolean; historyCapped: boolean; skippedEntries: number } };
 	try {
 		hub.render(120);
 		for (const key of ["u", "u", "u", "g", "d", "K", "G", "u", "g", "G"]) {
@@ -880,11 +880,13 @@ await scenario("what the pane says tracks what is true", async root => {
 			// rides the indicator row, which exists only when scrolled up.
 			const paused = frame.includes("tail paused");
 			assert(!paused || tail.historyLoaded, `after ${key}: says paused while the cursor runs`);
-			if (state.chatScroll > 0) assert.equal(paused, tail.historyLoaded, `after ${key}: paused label disagrees with the cursor`);
+			if (state.lastScroll > 0) assert.equal(paused, tail.historyLoaded, `after ${key}: paused label disagrees with the cursor`);
 
-			// The count is the reader's own offset, not a number about the file.
+			// The count is what the frame had below it, not a number about the
+			// file — and it is the frame's own arithmetic, so a reader holding
+			// a place while the child writes watches it climb.
 			const newer = /↓ (\d+) newer lines/.exec(frame)?.[1];
-			if (newer !== undefined) assert.equal(Number(newer), state.chatScroll, `after ${key}: newer-lines count is not the offset`);
+			if (newer !== undefined) assert.equal(Number(newer), state.lastScroll, `after ${key}: newer-lines count is not what the frame had below it`);
 
 			// Nothing above means no claim that there is.
 			if (!tail.truncatedHead) assert(!frame.includes("earlier conversation omitted"), `after ${key}: claims omission with nothing above`);
@@ -1203,6 +1205,314 @@ await scenario("records larger than a page do not spend the reader's reach", roo
 	// bounded, rather than handing back a press that did nothing.
 	assert(worst < 250, `one motion must stay responsive (worst ${worst.toFixed(0)} ms)`);
 	assertRange(ids(tail), ids(tail)[0]!, ids(tail).at(-1)!, "and what it loaded is one unbroken run");
+});
+
+// ── IV-0004: the reader's place is held by content, not by distance ────────
+//
+// A position counted as lines up from the newest is moved by every append, so
+// a child that keeps writing walked the reader down its own conversation: `g`
+// put the first record at the top and three five-record appends left it at
+// record 15. Every scrolled-back position drifted the same way; `g` is only
+// where the landmark made it visible. It happens exactly when the session is
+// fully resident, because holding pages parks the forward cursor — which is
+// the young child a reader is actually watching.
+
+/** A hub over `count` ordinary records, with a name of its own so the run dirs
+ * under the shared artifact root cannot collide. */
+function anchoredHub(root: string, name: string, count: number, padding = ""): { hub: AgentHubComponent; file: string } {
+	const file = path.join(root, `${name}.jsonl`);
+	writeSession(file, count, padding);
+	return { hub: hubFor(file, root, name, "running"), file };
+}
+
+/** Everything the pane says about where it is, read the way the fuzz reads it. */
+function place(hub: AgentHubComponent): { follow: boolean; lastScroll: number; chatAnchor?: { record: object; line: number } } {
+	return hub as unknown as { follow: boolean; lastScroll: number; chatAnchor?: { record: object; line: number } };
+}
+
+const topId = (hub: AgentHubComponent): number | undefined => renderedIds(hub.render(120).join("\n"))[0];
+const newerCount = (hub: AgentHubComponent): number | undefined => {
+	const found = /↓ (\d+) newer lines/.exec(hub.render(120).join("\n"))?.[1];
+	return found === undefined ? undefined : Number(found);
+};
+const appendRecords = (file: string, from: number, count: number): void => {
+	fs.appendFileSync(file, `${Array.from({ length: count }, (_, index) => message(from + index)).join("\n")}\n`);
+};
+
+// 30 ── The defect, as the reader met it. One press of `g`, then a child that
+// keeps writing: the start of the conversation stays at the top of the pane,
+// and the only number that moves is the count of what is below.
+await scenario("g holds the start of the conversation while the child writes", async root => {
+	const { hub, file } = anchoredHub(root, "g-holds", 60);
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		assert.equal(topId(hub), 0, "g puts the first record at the top");
+		assert.equal(place(hub).follow, false, "and leaves the tail");
+		let below = newerCount(hub)!;
+		assert(below > 0, "with a count of what is below it");
+
+		for (let round = 0; round < 3; round++) {
+			appendRecords(file, 60 + round * 5, 5);
+			await sleep(TAIL_POLL_MS + 150);
+			assert.equal(topId(hub), 0, `after ${(round + 1) * 5} appended records the start is still the start`);
+			const now = newerCount(hub)!;
+			assert(now > below, `and the count of newer lines climbs (${below} → ${now})`);
+			below = now;
+		}
+		assert.equal(place(hub).follow, false, "none of which resumed following");
+
+		// The way back is the reader's, and it is still one press.
+		hub.handleInput("G");
+		assert.equal(place(hub).follow, true, "G follows again");
+		assert(hub.render(120).join("\n").includes("MESSAGE-74"), "and lands on everything written meanwhile");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 31 ── The same for a position nobody would call a landmark, and where
+// following begins: at the tail, and nowhere short of it. A motion is also a
+// delta against the frame the reader saw, so two presses before one frame have
+// to land where two presses land.
+await scenario("a scrolled-back reader keeps their place, and only the tail follows", async root => {
+	const { hub, file } = anchoredHub(root, "place", 60);
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.handleInput("u");
+		const twoAtOnce = topId(hub);
+		const reached = newerCount(hub)!;
+		assert(reached > 0, "two half-page motions leave the tail");
+		assert(twoAtOnce !== undefined && twoAtOnce > 0, "and land inside the conversation");
+
+		appendRecords(file, 60, 5);
+		await sleep(TAIL_POLL_MS + 150);
+		assert.equal(topId(hub), twoAtOnce, "an append does not move the row the reader is reading");
+		assert(newerCount(hub)! > reached, "it moves the count of what is below it");
+
+		// Down, but not all the way: still a place, not the tail.
+		hub.handleInput("d");
+		hub.render(120);
+		assert.equal(place(hub).follow, false, "a motion short of the tail does not resume following");
+		assert(newerCount(hub)! > 0, "and still says what is below");
+
+		// All the way down is the tail, and the tail is following.
+		for (let press = 0; press < 60 && !place(hub).follow; press++) {
+			hub.handleInput("d");
+			hub.render(120);
+		}
+		assert.equal(place(hub).follow, true, "reaching the bottom follows");
+		assert.equal(newerCount(hub), undefined, "with nothing below to count");
+		assert(hub.render(120).join("\n").includes("MESSAGE-64"), "on the newest record");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 32 ── A jump is a place like any other. The match stayed put while the child
+// wrote, or the pane walked the reader off the thing they searched for.
+await scenario("a search jump stays on its match while the child writes", async root => {
+	const { hub, file } = anchoredHub(root, "jump", 300);
+	try {
+		hub.render(120);
+		for (const key of ["/", "M", "E", "S", "S", "A", "G", "E", "-", "4", "2", "\r"]) hub.handleInput(key);
+		const frame = hub.render(120).join("\n");
+		assert(frame.includes("MESSAGE-42"), "the jump lands on its match");
+		assert.equal(place(hub).follow, false, "away from the tail");
+		const held = topId(hub);
+
+		appendRecords(file, 300, 20);
+		await sleep(TAIL_POLL_MS + 150);
+		assert(hub.render(120).join("\n").includes("MESSAGE-42"), "and the match is still on screen after the child writes");
+		assert.equal(topId(hub), held, "at the same row of the same record");
+	} finally {
+		hub.dispose();
+	}
+});
+
+/** A conversation of tool calls whose rendered height really does change when
+ * expanded. `read` is one pi registers a renderer for, so it summarises
+ * collapsed and prints its lines expanded — measured 180 → 544 lines over 30
+ * calls. A tool with NO registered renderer (`echo`) draws the same rows
+ * either way, which made the first version of scenario 33 test nothing: it
+ * passed on the code that has the defect. */
+function writeToolSession(file: string, count: number, resultLines: number): void {
+	const lines = [JSON.stringify({ type: "session-info", id: "tools" })];
+	for (let index = 0; index < count; index++) {
+		lines.push(JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `MESSAGE-${index}` }, { type: "toolCall", id: `call-${index}`, name: "read", arguments: { filePath: `/tmp/read-${index}.txt` } }] } }));
+		lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `call-${index}`, content: [{ type: "text", text: Array.from({ length: resultLines }, (_, row) => `out-${index}-${row}`).join("\n") }] } }));
+	}
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
+
+// 33 ── Expanding tool output changes the height of every group on the screen,
+// so a distance from the bottom lands somewhere else entirely. The record the
+// reader was reading is still the record they were reading.
+await scenario("expanding tool output keeps the record the reader is on", root => {
+	const file = path.join(root, "expand.jsonl");
+	writeToolSession(file, 60, 8);
+
+	// The fixture's own property, measured off the builder rather than off a
+	// frame: `linesKnown` counts what a walk produced, which shrinks as groups
+	// grow, so it cannot say whether the CONVERSATION got taller. Without this
+	// check the scenario proves nothing — its first version used `echo`, which
+	// pi has no renderer for, so it drew identical rows either way and passed
+	// against the code that has the defect.
+	const measured = new SessionTail(file);
+	measured.poll();
+	const wholeThing = { ...renderOptions(root), scroll: 100_000 };
+	const collapsedHeight = buildChatWindow(measured, 120, wholeThing).linesKnown;
+	const expandedHeight = buildChatWindow(measured, 120, { ...wholeThing, expandedTools: true }).linesKnown;
+	assert(expandedHeight > collapsedHeight * 1.4, `expanding must change the fixture's height (${collapsedHeight} → ${expandedHeight})`);
+
+	const hub = hubFor(file, root, "expand", "running");
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.handleInput("u");
+		const before = topId(hub);
+		assert(before !== undefined && before > 0, "the reader is somewhere inside the conversation");
+
+		hub.handleInput("x");
+		hub.render(120);
+		assert(renderedIds(hub.render(120).join("\n")).includes(before), `expanding keeps MESSAGE-${before} on the screen`);
+
+		hub.handleInput("x");
+		hub.render(120);
+		assert(renderedIds(hub.render(120).join("\n")).includes(before), "and so does collapsing again");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 34 ── The sharpest version: the lines arrive INSIDE the anchored record's own
+// group, below the row the reader is on, when a pending call's result lands.
+// The row must not move, and a record with unresolved calls is never cached,
+// so this is the group the pane rebuilds every frame.
+await scenario("a result landing under the anchored record does not move it", async root => {
+	const file = path.join(root, "pending.jsonl");
+	const lines = [
+		JSON.stringify({ type: "session-info", id: "pending" }),
+		JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "MESSAGE-0" }, { type: "toolCall", id: "late", name: "echo", arguments: {} }] } }),
+	];
+	for (let index = 1; index <= 50; index++) lines.push(message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "pending", "running");
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		assert.equal(topId(hub), 0, "the reader is on the record whose call has not come back");
+		const below = newerCount(hub)!;
+
+		fs.appendFileSync(file, `${JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "late", content: [{ type: "text", text: "LATE-RESULT" }] } })}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+		assert.equal(topId(hub), 0, "the result renders into their group without moving their row");
+		assert(newerCount(hub)! > below, "the group grew below them");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 35 ── The one place the pane still moves under a reader, and the reason it is
+// a different thing from the defect. The forward trim drops records off the
+// front of a conversation the reader still has; a reader standing on the front
+// is standing on records that are being dropped, so the pane puts them on the
+// oldest one left, under the marker that is now true of what they were reading.
+//
+// It is not the drift: nothing is measured against a moving bottom, and the row
+// they were reading is gone rather than displaced. It is also confined — a
+// reader anywhere but the trimmed window holds, and this session is pinned at
+// the 400-record cap, so every append trims. What must hold is that they land
+// on a record that exists, keep their distance from the tail, and never get
+// silently returned to it.
+await scenario("a trim under the reader lands them on the oldest record left", async root => {
+	const { hub, file } = anchoredHub(root, "trim", 400);
+	const tailOf = (): { records: object[] } => (hub as unknown as { tail: { records: object[] } }).tail;
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		assert.equal(topId(hub), 0, "the reader is at the start of a fully resident session");
+		assert(place(hub).lastScroll > 0, "and away from the tail");
+
+		appendRecords(file, 400, 50);
+		await sleep(TAIL_POLL_MS + 150);
+		const frame = hub.render(120).join("\n");
+		assert.equal(topId(hub), 50, "the trim took records 0-49, so record 50 is the nearest place left");
+		assert.equal(place(hub).follow, false, "which is a place, not the tail");
+		assert(frame.includes("earlier conversation omitted"), "under a marker that is now true of it");
+
+		// Every further append trims again, and every time the answer is the
+		// same one: the oldest record that is actually there.
+		for (let round = 0; round < 3; round++) {
+			appendRecords(file, 450 + round * 5, 5);
+			await sleep(TAIL_POLL_MS + 150);
+			const oldest = recordId(tailOf().records[0] as { message?: { content?: unknown } });
+			assert.equal(topId(hub), oldest, `round ${round}: the reader is on the oldest record still resident`);
+			assert.equal(place(hub).follow, false, `round ${round}: and has not been handed back to the tail`);
+			assert(newerCount(hub)! > 0, `round ${round}: with the distance to it counted honestly`);
+		}
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 36 ── A rewrite is a different conversation, and a place in the old one is
+// measured against nothing — the rule a scroll offset needed too, told apart
+// from a trim by the attachment it was taken under.
+await scenario("a rewrite under the reader returns them to the tail", async root => {
+	const { hub, file } = anchoredHub(root, "rewrite", 60);
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		// The frame is what turns the press into a place, and a place is what
+		// this is about: before it, the pane is holding a motion, not an anchor.
+		hub.render(120);
+		assert.notEqual(place(hub).chatAnchor, undefined, "the reader has a place in the conversation on screen");
+		assert.equal(place(hub).follow, false, "away from the tail");
+
+		fs.rmSync(file);
+		fs.writeFileSync(file, `${[JSON.stringify({ type: "session-info", id: "replaced" }), ...Array.from({ length: 30 }, (_, index) => message(900 + index))].join("\n")}\n`);
+		await sleep(TAIL_POLL_MS + 150);
+
+		// The frame is where the pane notices: a `requestRender` the host has
+		// not answered yet leaves the old place in the fields, which is why
+		// this reads the frame first and the fields after it.
+		assert(hub.render(120).join("\n").includes("MESSAGE-929"), "a different file under the same name is drawn from its newest record");
+		assert.equal(place(hub).follow, true, "followed, not held at a place in the conversation that is gone");
+		assert.equal(place(hub).chatAnchor, undefined, "with no anchor into it left behind");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 37 ── The marker row is a place too. `g` on a session too big to page whole
+// lands on the row that says the top of the pane is not the start of the
+// session, and keeping it is the difference between a pane that admits there
+// is more above and one that silently claims it is showing the beginning.
+await scenario("g holds the marker row, not the record under it", root => {
+	const file = path.join(root, "ceiling.jsonl");
+	writeSession(file, 2600, "p".repeat(3000));
+	const hub = hubFor(file, root, "ceiling", "running");
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		const first = hub.render(120).join("\n");
+		assert(first.includes("earlier conversation omitted"), "the pane says the conversation continues above");
+		assert(first.includes("y copies the path"), "and hands the rest to pi, having stopped paging");
+		const top = topId(hub);
+
+		// No key, no append: the same place has to draw the same frame, or the
+		// pane would walk itself a row per render.
+		for (let frame = 0; frame < 3; frame++) {
+			const again = hub.render(120).join("\n");
+			assert(again.includes("earlier conversation omitted"), `frame ${frame}: the marker survives being re-resolved`);
+			assert.equal(topId(hub), top, `frame ${frame}: and so does the row under it`);
+		}
+	} finally {
+		hub.dispose();
+	}
 });
 
 fs.rmSync(SANDBOX, { recursive: true, force: true });

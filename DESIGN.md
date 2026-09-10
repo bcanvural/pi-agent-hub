@@ -292,7 +292,11 @@ actual want: observe, type, return.
   1600 records, and every page is handed back when the reader returns to the
   tail. While pages are held the forward cursor is parked, so the resident set
   cannot grow behind the reader and nothing is ever evicted under them. See
-  [IV-0003](docs/IV-0003-session-history-paging.md).
+  [IV-0003](docs/IV-0003-session-history-paging.md). A reader who is not
+  following is held by the record under the pane's top row, not by a distance
+  from the newest line, so a child's appends move the count of what is below
+  and nothing else; the builder resolves that place and reports back the row it
+  drew. See [IV-0004](docs/IV-0004-content-anchored-scroll.md).
 - **Composer**: a single input row. Enter writes a steer request; the row shows
   its lifecycle from the ack file (`queued n/20` → `delivered` → failed), plus
   `i` interrupt / `D` stop through the same inbox.

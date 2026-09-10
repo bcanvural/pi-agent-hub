@@ -149,6 +149,16 @@ export class SessionTail {
 	 * reader thinks it read. */
 	private identity = "";
 	private anchor: Buffer = Buffer.alloc(0);
+	/** How many times this reader has attached to the file.
+	 *
+	 * Every attachment replaces every record object, so a chat anchor taken
+	 * under an earlier one names a conversation that is no longer on screen
+	 * and has to be given up. A front trim also drops record objects and does
+	 * NOT touch this — that reader still has their conversation, just less of
+	 * its head, and the nearest surviving place is where they belong. One
+	 * number for the whole attachment: a generation per record is the cost the
+	 * render cache exists to avoid. */
+	attachments = 0;
 
 	constructor(filePath: string) {
 		this.filePath = filePath;
@@ -252,6 +262,7 @@ export class SessionTail {
 		let reset = false;
 		if (!this.started || stat.size < this.offset) {
 			reset = true;
+			this.attachments++;
 			this.records.length = 0;
 			this.recordOffsets.length = 0;
 			this.historyPages = 0;
@@ -592,6 +603,24 @@ export class SessionTail {
 	}
 }
 
+/** Where the viewport sits, held by content rather than by distance.
+ *
+ * A distance from the newest line is moved by every append: the record the
+ * reader parked on slides out of the pane one row per row the child writes,
+ * which is what `g` made obvious and what every scrolled-back position did
+ * quietly. A record and a row inside it survive appends, because appends
+ * happen below both. */
+export interface ChatAnchor {
+	/** The record whose group holds the viewport's top row. Held by object:
+	 * indices drift under appends and trims. */
+	record: object;
+	/** The top row's offset from that group's first row. `-1` is the omission
+	 * marker above the group — furniture, not conversation, and the row that
+	 * says the top of the pane is not the start of the session. It clamps
+	 * away harmlessly on a group that has no marker above it. */
+	line: number;
+}
+
 export interface ChatRenderOptions {
 	tui: TUI;
 	cwd: string;
@@ -603,8 +632,13 @@ export interface ChatRenderOptions {
 	dim: (text: string) => string;
 	/** How many lines the pane will actually show. */
 	viewHeight: number;
-	/** Lines up from the newest; 0 is the live tail. */
+	/** Lines up from the newest; 0 is the live tail. Used when `anchor` is
+	 * unset — a motion names a quantity of lines, and the frame it asked for
+	 * turns that quantity into an anchor. */
 	scroll: number;
+	/** Where the reader's place is. Takes precedence over `scroll`: the
+	 * quantity was only ever a way to arrive somewhere. */
+	anchor?: ChatAnchor;
 }
 
 /** Where one record's lines sit within the returned window. */
@@ -626,6 +660,15 @@ export interface ChatWindow {
 	atOldest: boolean;
 	/** Record groups intersecting the window, oldest first. */
 	groups: ChatGroupSpan[];
+	/** What this frame actually put at its top row — the place to hold on to.
+	 * Undefined when the window drew nothing. Resolving it reproduces this
+	 * same window, so storing it back is what makes a clamp, a group that
+	 * changed height, and an anchor the trim ate settle in one frame instead
+	 * of drifting frame after frame. */
+	anchor: ChatAnchor | undefined;
+	/** Lines below the window's last row: what `↓ N newer lines` counts, and
+	 * zero exactly when the pane is sitting on the live tail. */
+	scroll: number;
 }
 
 /** Lines one tool call may contribute before the pane summarises it.
@@ -1162,17 +1205,29 @@ function groupLines(record: SessionRecord, resultsByCallId: ResultsById, width: 
 export function buildChatWindow(tail: SessionTail, width: number, options: ChatRenderOptions): ChatWindow {
 	const resultsByCallId = collectResults(tail.records);
 
+	// Where the walk has to reach. An anchor names a record, so it stops on
+	// that record and renders nothing older; a scroll names a quantity of
+	// lines, so it stops once it has them. Either way nothing above the
+	// viewport is rendered, which is what keeps the cost the viewport's.
+	//
+	// An anchor whose record is no longer resident finds nothing to stop on
+	// and walks everything — which is the landing the trim case wants anyway.
+	const anchored = options.anchor !== undefined;
+	const anchorIndex = options.anchor ? (tail.records as object[]).indexOf(options.anchor.record) : -1;
 	const wanted = Math.max(1, options.viewHeight + Math.max(0, options.scroll));
 	const walked: Array<{ record: SessionRecord; lines: string[] }> = [];
 	let linesKnown = 0;
 	let index = tail.records.length - 1;
-	for (; index >= 0 && linesKnown < wanted; index--) {
+	for (; index >= 0; index--) {
 		const record = tail.records[index]!;
 		const lines = groupLines(record, resultsByCallId, width, options);
 		walked.push({ record, lines });
 		linesKnown += lines.length;
+		if (anchored ? index <= anchorIndex : linesKnown >= wanted) break;
 	}
-	const atOldest = index < 0;
+	// `index` is the oldest record the walk rendered, or below zero when it ran
+	// out of records before it was satisfied.
+	const atOldest = index <= 0;
 
 	const all: string[] = [];
 	const spans: Array<{ record: SessionRecord; start: number; end: number }> = [];
@@ -1181,6 +1236,7 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		spans.push({ record, start: all.length, end: all.length + lines.length });
 		all.push(...lines);
 	}
+	let markerRow = false;
 	if (atOldest) {
 		while (all.length > 0 && !(all.at(-1) ?? "").trim()) all.pop();
 		// Three things the top of the window may have to admit, in one row:
@@ -1200,6 +1256,7 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		if (parts.length > 0) {
 			parts.push(tail.truncatedHead && !tail.historyCapped ? "scroll up for more" : "y copies the path to read it in pi");
 			all.unshift(options.dim(`↑ ${parts.join(" · ")}`));
+			markerRow = true;
 			for (const span of spans) {
 				span.start += 1;
 				span.end += 1;
@@ -1207,9 +1264,35 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 		}
 	}
 
-	const scroll = Math.min(Math.max(0, options.scroll), Math.max(0, all.length - options.viewHeight));
-	const end = all.length - scroll;
-	const windowStart = Math.max(0, end - options.viewHeight);
+	// One window, two ways of saying where it starts, resolved in the
+	// coordinates the window is built in — which is the whole reason the
+	// resolve lives here rather than in the pane. `bottomOffsetOfRecord` counts
+	// raw group lines; these lines have had a marker put above them and blank
+	// rows taken off the bottom, so a position computed out there is a position
+	// off by that furniture, and re-reading it back would move the pane by the
+	// difference on every frame.
+	const maxTop = Math.max(0, all.length - options.viewHeight);
+	let top: number;
+	if (options.anchor !== undefined) {
+		const span = spans.find(candidate => candidate.record === options.anchor!.record);
+		if (span === undefined) {
+			// The record the reader was anchored to is not resident any more:
+			// the forward trim took it from the front while they were reading
+			// it. The oldest record still here is the nearest surviving place,
+			// under a marker that is now true of what they were reading.
+			top = 0;
+		} else {
+			// A group that grew keeps the reader's row where it was; one that
+			// shrank under them keeps them inside it rather than above it.
+			const height = span.end - span.start;
+			top = span.start + Math.min(Math.max(options.anchor.line, -1), Math.max(0, height - 1));
+		}
+	} else {
+		top = maxTop - Math.min(Math.max(0, options.scroll), maxTop);
+	}
+	const windowStart = Math.min(Math.max(0, top), maxTop);
+	const end = Math.min(all.length, windowStart + options.viewHeight);
+	const scroll = all.length - end;
 	const groups: ChatGroupSpan[] = [];
 	for (const span of spans) {
 		const clampedEnd = Math.min(span.end, all.length);
@@ -1221,10 +1304,31 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 			end: Math.min(options.viewHeight, clampedEnd - windowStart),
 		});
 	}
+	// What the frame put at its top row, for the pane to hold on to. Reported
+	// rather than assumed: the row asked for is not always the row drawn — the
+	// bound above pulls a position that has run past the bottom back to the
+	// tail, and a trimmed anchor lands here at the top instead.
+	let anchor: ChatAnchor | undefined;
+	if (end > windowStart && spans.length > 0) {
+		if (markerRow && windowStart === 0) anchor = { record: spans[0]!.record, line: -1 };
+		else {
+			for (const span of spans) {
+				if (span.start <= windowStart && windowStart < span.end) {
+					anchor = { record: span.record, line: windowStart - span.start };
+					break;
+				}
+			}
+			// Only reachable if the top row belongs to no group at all, which
+			// the construction above does not produce. Naming the oldest
+			// walked record is a place; leaving it undefined would be read as
+			// "following", which would be a false claim about a scrolled pane.
+			anchor ??= { record: spans[0]!.record, line: 0 };
+		}
+	}
 	const window = all.slice(windowStart, end);
 	// Pi's renderer throws on any row wider than the terminal, and these rows
 	// come from components that were not told our width is a panel column.
-	return { lines: window.map(line => truncateToWidth(line, width)), linesKnown: all.length, atOldest, groups };
+	return { lines: window.map(line => truncateToWidth(line, width)), linesKnown: all.length, atOldest, groups, anchor, scroll };
 }
 
 /** Lines from the live tail up to and including `recordIndex`'s group — the

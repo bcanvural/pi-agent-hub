@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
-**Status:** proposed; awaiting implementation  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: not started; gauntlet: not run  
+**Status:** implemented  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 8 new scenarios (7 of which fail at the parent commit), 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; gauntlet: not run  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -121,55 +121,118 @@ Reproduction is in [Evidence](#evidence-and-reproduction).
 ### Position is an anchor, not a distance
 
 The pane's position while not following is `{ record: object, line: number }`:
-the record whose group holds the viewport's top row, and that row's index
-within the group counted from the group's top. `follow` is true exactly when
-there is no anchor.
+the record whose group holds the viewport's top row, and that row's offset
+from the group's first row. `follow` is true exactly when there is no anchor.
 
-`chatScroll` stops being state. It becomes a per-frame quantity derived from
-the anchor:
+`chatScroll` stops being state.
+
+### The resolve lives in the builder — changed during implementation
+
+This document first specified the resolve in the pane, from
+`bottomOffsetOfRecord`:
 
 ```
 below  = bottomOffsetOfRecord(anchor.record)          // tail … through the group
 scroll = below − min(anchor.line, groupHeight − 1) − viewHeight
-scroll = clamp(scroll, 0, atOldest ? linesKnown − viewHeight : ∞)
 ```
 
-The `min` is the height change: a group that shrank under the anchor keeps
-the anchor inside it; a group that grew keeps the same top row. When the child
-appends, `below` grows by exactly the lines appended and `scroll` grows with
-it — the viewport does not move. That is the whole fix; everything below is
-keeping the edges honest.
+**That is off by the pane's own furniture, every frame.**
+`bottomOffsetOfRecord` sums raw group lines; the window the builder draws has
+had an omission marker put above it and trailing blank rows taken off the
+bottom, both conditional on `atOldest`, which is not known until the walk
+finishes. So the scroll computed out there is not the scroll that produces the
+window, the builder then reports a different anchor, storing it back resolves
+to a different scroll again, and the pane creeps by the difference on every
+frame. The drift would have been smaller than the one being fixed and harder
+to see.
+
+`buildChatWindow` therefore takes the anchor and resolves it in the
+coordinates it draws in, after the marker and the pop:
+
+```
+maxTop      = max(0, all.length − viewHeight)
+span        = the anchor record's span in `all`
+top         = span.start + clamp(anchor.line, −1, max(0, height − 1))
+windowStart = min(max(0, top), maxTop)
+scroll      = all.length − min(all.length, windowStart + viewHeight)
+```
+
+Two properties follow, and both are why it belongs here:
+
+- **Append invariance is exact.** An append adds lines at the end of `all` and
+  cannot change `span.start` of the anchor's group, because the walk starts at
+  the anchor and everything appended is below it. `windowStart` is unchanged,
+  so the top row is the same row of the same record. Not "within a line or
+  two" — identical.
+- **Resolve∘report is a fixed point.** Resolving the reported anchor
+  reproduces the same `windowStart`, so a frame with no keypress and no append
+  draws the same frame. Where the builder had to correct the ask — a position
+  run past the bottom, a group that shrank, an anchor the trim ate — the
+  correction is what gets stored, and it settles in one frame.
+
+The walk changes shape to match: it stops on the anchor's record rather than
+after `viewHeight + scroll` lines, which is the same bounded walk with a
+different stopping rule (`atOldest` becomes `index <= 0`, exactly equivalent
+to the old `index < 0` post-decrement for every input). An anchor whose record
+is not resident finds nothing to stop on, walks everything, and lands at
+`top = 0` — which is the trim fallback the design already wanted.
+
+### The marker row is a place: `line = −1`
+
+A reader at the top of a paged session has the omission marker on their top
+row, and `atOldest` puts that marker at `all[0]`, above the oldest group. An
+anchor of "oldest record, line 0" therefore resolves one row *below* it and
+the marker falls off the screen — the pane would stop admitting there is more
+above (IV-0003 invariant 4) the moment `g` finished.
+
+So `line` is the top row's offset from the group's first row, and `−1` names
+the row above it. It is the marker when there is one and clamps away
+harmlessly when there is not, which is also what makes it safe to keep across
+a page that reaches byte zero and retires the marker.
 
 ### One builder; the builder reports the anchor
 
-`buildChatWindow` gains one output: the anchor of the window it just built —
-the record and in-group line at its top row. It already knows both; `groups`
-is derived from the same walk. After every frame the hub stores that reported
-anchor back, so a clamp, a shrunk group, or a `min` that bit all re-anchor to
-what is actually at the top. The anchor therefore never describes a row the
-pane did not draw.
+`buildChatWindow` gains two outputs: `anchor`, the place its top row landed
+on, and `scroll`, the lines below its last row. After every frame the pane
+stores the reported anchor back. The anchor therefore never describes a row
+the pane did not draw.
 
-No second builder, no top-anchored walk. The builder still takes `scroll` and
-still walks newest-first; the anchor is what the hub resolves *into* a scroll
-before calling it, and what it reads back afterwards.
+No second builder, no top-anchored walk. The builder still walks newest-first
+and still accepts a `scroll`, which is what a motion is.
 
 ### Motions are deltas against the last frame
 
-`K`/`J`/`u`/`d`/`PgUp`/`PgDn` compute `scroll' = memo.scroll + delta` from the
-last rendered frame's derived scroll, exactly as today, and then re-anchor by
-building. The frame that draws a motion is the one that writes the anchor.
-Between a keypress and its frame, nothing is appended — `requestRender` is
-immediate and the poll timer is not — and if a poll ever does land between
-them the delta was against a frame the reader was looking at, which is the
-only frame a delta can honestly be against.
+A motion is a quantity — half a pane, a pane, all the way — and only a frame
+knows which record that lands on. So a motion sets `scrollRequest`, the pane's
+one transient, and the frame it asks for turns it into an anchor. Two fields
+carry what a single `chatScroll` used to:
 
-`g` resolves to `scroll = ∞` (clamped by the builder to the oldest record,
-line 0, as today), after loading history to the start as today.
+- `scrollRequest`, a motion's target, alive for exactly one frame;
+- `lastScroll`, the scroll the last frame resolved — not the position, but
+  what a delta is measured against and what the indicator counts.
 
-`G`, and any motion whose derived scroll reaches 0, clears the anchor and
-calls `returnToTail()` — release and poll — unchanged.
+`K`/`J`/`u`/`d`/`PgUp`/`PgDn` compute `(scrollRequest ?? lastScroll) + delta`,
+so two presses before one frame accumulate the way a held key does, and a
+delta is always against the frame the reader was looking at.
 
-A search jump computes its offset as today and re-anchors from the frame.
+`g` requests `Number.MAX_SAFE_INTEGER`, after loading history to the start as
+today; the builder clamps it to the top and reports the marker row.
+
+`G`, and any motion whose target reaches 0, clears both fields and calls
+`returnToTail()` — release and poll — unchanged.
+
+A search jump computes its offset from `bottomOffsetOfRecord` as today, keeps
+the match's group at the foot of the pane as today, and re-anchors from the
+frame.
+
+**`render` clears the request, not the pane.** A frame that returns before it
+composes the conversation — nothing selected, a workflow coordinator shell —
+never looks at the request, and a request left set is a pane reporting that it
+is not following with nowhere to be, which no later keypress clears. The fuzz
+walked into exactly that through a scope toggle. One clear in `render` after
+`renderChat` returns covers every such path, present and future; the pane
+reads the value on its way past, which is what keeps the indicator row
+reserved on the very frame a motion is answered.
 
 ### Reaching zero without a keypress still releases
 
@@ -177,6 +240,32 @@ The render clamp can pull the derived scroll to zero when the resident
 records draw no rows (IV-0003's known limitation). Zero means following, so
 that path must clear the anchor and release pages, as it does now. The fuzz
 invariant "following must never hold pages" is the check.
+
+### Known limitation: a reader standing on records that are being dropped
+
+A session pinned at the 400-record cap trims from the front on *every* append.
+A reader anchored at the very oldest record is therefore standing on records
+that are being dropped, and each trim moves them to the oldest one left —
+measured stepping 50 → 55 → 60 → 65 across four five-record appends.
+
+This is not the drift. Nothing is measured against a moving bottom; the row
+they were reading is *gone* rather than displaced, and the pane says so with
+the omission marker. It is also confined: a reader anywhere but inside the
+trimmed window holds, a session under the cap never trims at all, and `g` on a
+session with history above it loads pages, which parks the forward cursor and
+stops the trim outright (probe A below: the top row and the marker held across
+appends with `tail paused` shown).
+
+Accepted rather than fixed, because both fixes are worse. Parking the forward
+cursor whenever a reader is anchored puts "tail paused" on the pane for a
+state the reader did not create, and freezes the climbing count that is the
+point of this initiative. Not trimming while a reader is anchored grows the
+resident set without bound, which is the eviction problem IV-0003 measured at
++60 MB and a frozen transcript. The remaining option is what is built: land
+them on the oldest record that exists, and keep saying there is more above.
+
+Reproduction: scenario 35, `a trim under the reader lands them on the oldest
+record left`.
 
 ### When the anchor's record is gone
 
@@ -203,12 +292,19 @@ records it with the anchor. Not per-record epochs (IV-0003 non-goal); one
 number for the whole attachment, which the hub already implicitly relies on
 when it resets position in `select` and `attachTail`.
 
-### `x` keeps the record
+### `x` keeps the record, and gives up the row inside it
 
-Toggling tool expansion invalidates the memo and keeps the anchor. The
-record at the top of the pane stays there; its line is clamped to the group's
-new height. Today the offset is kept and the record changes, which is the
-same defect at a smaller scale.
+Toggling tool expansion keeps the anchor's record and snaps its `line` to 0
+(the marker row stays the marker row). Keeping the row was the first
+implementation and it is wrong: a `read` group triples in height when
+expanded (measured 180 → 544 rows over 30 calls), so row five of the
+collapsed group and row five of the expanded one are different sentences. The
+pane landed mid-output with the record that output belongs to scrolled off the
+top — the anchor was held faithfully and the result was still disorienting.
+Snapping puts the record the reader was reading at the top of the pane, whole,
+which is what this document's user outcome asked for.
+
+Today's behaviour is neither: the offset is kept and the record changes.
 
 ### The footer counts what it says
 
@@ -223,10 +319,13 @@ paused (history held). Neither is a fixed number wearing a live label.
    record gone, group empty, tail replaced — falls back by the rules above
    and never throws or indexes past the record set.
 2. Width discipline unchanged: the builder's rows are the same rows.
-3. **Following is having no anchor.** `follow === (anchor === undefined)`
-   after every frame and every key. This replaces the fuzz's `follow ===
-   (chatScroll === 0)`; the derived scroll is 0 whenever there is no anchor,
-   so the old check follows from the new one.
+3. **Following is having no place.** `follow` is a getter over
+   `chatAnchor === undefined && scrollRequest === undefined`, so it cannot
+   disagree with itself — structurally, rather than by a check. What it can
+   disagree with is the frame, and that is what the fuzz asserts instead:
+   `follow === (lastScroll === 0)` after every frame. A pane that claims to
+   follow while the frame has lines below it, or that holds a place the frame
+   put on the tail, is the freeze IV-0003's rounds 1 and 2 were spent on.
 4. **Following never holds pages** (unchanged).
 5. **Appends do not move an anchored reader.** For a fixed anchor, a frame
    after an append shows the same top row as the frame before it, unless the
@@ -238,35 +337,46 @@ paused (history held). Neither is a fixed number wearing a live label.
    the tail to the anchor, which is the walk the builder does anyway for that
    scroll; no frame walks further than it did before. Render still does no
    I/O.
-8. Honest labels: the footer's number is the number of lines below the
-   viewport now; the marker's claims are unchanged.
+8. Honest labels: the indicator's number is the frame's own count of lines
+   below it, so it climbs while a stopped reader stays put; the marker's
+   claims are unchanged, including that it survives being re-resolved.
 9. Reads only (AGENTS.md 4).
+10. **A motion is answered by exactly one frame.** `scrollRequest` is set by a
+    key and cleared by the next `render`, on every path through the pane
+    including the ones that draw no conversation.
 
 ## Implementation locations and consumers
 
-- `src/hub.ts` — `chatScroll`/`follow` fields become `anchor` (+ the
-  attachment counter it was taken under); `scrollChat`, the `g`/`G`/`x`
-  handlers, `jumpToMatch`, the render clamp block, the width-change reset,
-  `select`/`attachTail` position resets, `atLoadedTop`, the footer. Every
-  site that reads or writes `chatScroll`/`follow` today —
-  `grep -n "chatScroll\|this.follow" src/hub.ts` — is a site.
-- `src/session-view.ts` — `ChatWindow` gains `anchor`; `SessionTail` gains
-  `attachments`. `buildChatWindow` and `bottomOffsetOfRecord` are otherwise
-  unchanged; consider letting the builder take an anchor directly so the
-  resolve and the build are one walk, if measurement shows two walks cost
-  something (expected not to: the second is warm).
-- `scripts/fuzz-session-view.ts` — invariant 3 rewritten; invariant 5 added
-  (compare the top row's record and line across a writer append); the state
-  peek reads `anchor` instead of `chatScroll`.
-- `scripts/test-session-view.ts` — scenarios below.
-- `README.md` — nothing in the key table changes; one sentence that a
-  scrolled-back pane holds its place while the child writes and `G` resumes
-  following.
-- `AGENTS.md` — no new invariant; if one sentence is added anywhere it is to
-  invariant 5's paragraph: position is held by record, not by line count.
+- `src/hub.ts` — `chatScroll` and the stored `follow` are gone. In their
+  place: `chatAnchor`, `chatAnchorAttachment`, `scrollRequest`, `lastScroll`,
+  a `follow` getter, and `resetChatPosition()` (the one place that gives a
+  place up). Rewired: `scrollChat`, the `g`/`G`/`x` handlers, `jumpToMatch`,
+  the build block in `renderChat` (the old clamp is gone — the builder owns
+  it), the width-change reset, `select`/`attachTail`, `atLoadedTop`,
+  `chatOptions` (carries no position), the indicator row, and one line in
+  `render` that clears the request.
+- `src/session-view.ts` — new `ChatAnchor`; `ChatRenderOptions` gains
+  `anchor?`; `ChatWindow` gains `anchor` and `scroll`; `SessionTail` gains
+  `attachments`. `buildChatWindow`'s walk stops on the anchor's record and its
+  window resolve covers both modes. `bottomOffsetOfRecord` is unchanged and
+  still used by the search jump.
+- `scripts/fuzz-session-view.ts` — the state peek reads `lastScroll` and
+  `chatAnchor`; invariant 3 rewritten against the frame; invariants 5 and 6
+  added; new `anchored` and `appendHeldAPlace` coverage. Also a `poll` action
+  that models the timer's consuming half (`tail.poll()` + the pane's public
+  `invalidate()`), because without it a child's appends only land at
+  re-attachment and invariant 5 would never be reached — the header's note
+  about what the fuzz does not cover is updated to say so.
+- `scripts/test-session-view.ts` — scenarios 30-37 below; scenario 22's
+  claims check reads `lastScroll` for the same claim it made before.
+- `README.md` — one paragraph: the pane holds your place by record, the count
+  is what moves, only you move the view.
+- `AGENTS.md` — invariant 5 gains "a reader's place is a record, never a line
+  count", with the measurement and the reason the resolve belongs in the
+  builder; the Layout row for `session-view.ts` names the resolve.
+- `DESIGN.md` — two sentences in the chat-pane bullet, linking here.
 - `IV-0003` — its "one scroll model: bottom-relative" decision and the
-  "top-anchored scroll mode" non-goal are marked superseded by this document
-  (done alongside this draft).
+  "top-anchored scroll mode" non-goal are marked superseded in part.
 - Consumers: `hub.ts` is the only consumer of the builder and the tail.
 
 ## Non-goals
@@ -326,48 +436,169 @@ node --experimental-strip-types scripts/_probe-drift.ts
 
 Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
-### Harness scenarios to add (`npm run test:session-view`)
+### Harness scenarios (`npm run test:session-view`)
 
-Each is the fixture for one decision above; each must fail on `main` before
-the change and pass after.
+Eight added, 29 → 37, each the fixture for one decision above.
 
-1. **`g` holds the start.** 60-record session, running; `g`; append 5 three
-   times with a poll between each; the frame's first `MESSAGE-` is 0 every
-   time, `follow` is false, and the footer's count grows by the appended
-   lines each round.
-2. **A plain scroll-up holds its place.** `u` `u` from the tail; append;
-   the first visible id is unchanged; the footer grew.
-3. **Scrolling down partway does not resume following.** From an anchor,
-   `d` until one motion short of the tail; append; still anchored, still not
-   following; one more `d` reaches the tail, follows, and shows the newest
-   record.
-4. **A search jump stays on its match** across an append.
-5. **`x` keeps the record at the top** on a session whose tool groups change
-   height when expanded.
-6. **The anchored record grows.** Anchor on an assistant record with a
-   pending tool call; append its result; the anchor's record is still the top
-   row and the frame is one that includes the result's lines below it.
-7. **Front trim moves the anchor to the oldest resident.** 400-record
-   session, `g` (fully resident, no pages), append 50; the top row is the
-   new oldest resident record under the omission marker, and the pane is not
-   following.
-8. **A rewrite under an anchor returns to the tail.** Anchored; replace the
-   file (new inode); after the poll the pane follows and shows the new
-   file's newest record.
-9. **The zero-row clamp still releases** (IV-0003 scenario 12 re-run against
-   the anchor: `follow` true, no pages held).
-10. **The fuzz** runs clean for its default duration with invariant 5 added,
-    and reports `scrolledUp` and `appendedWhileAnchored` coverage both
-    non-zero.
+**Seven of the eight fail at `6f6a143`, this branch's parent, and pass here.**
+Verified by copying this file into a worktree at that commit, renaming
+`lastScroll` back to `chatScroll` and turning the one anchor-identity
+assertion into its `follow` equivalent, so what runs there tests behaviour
+rather than field names. The eighth, scenario 37, passes at the parent too:
+the old pane also draws the same frame twice when nothing changes, because a
+stored offset is trivially its own fixed point. It is kept because it pins the
+property the new resolve has to earn, and because the `line = −1` convention
+it covers was added in response to a frame that lost the marker.
 
-### Measurements to record on landing
+30. **`g` holds the start of the conversation while the child writes.**
+    60 records; `g`; five appended three times with a poll between each. The
+    top row is `MESSAGE-0` every time, the pane does not resume following, and
+    the newer-lines count climbs on each round. `G` then lands on everything
+    written meanwhile.
+31. **A scrolled-back reader keeps their place, and only the tail follows.**
+    Two `u` before one frame land where two presses land (the delta carry);
+    an append leaves the top row alone and moves the count; one `d` short of
+    the tail is still a place, not following; the bottom follows and has
+    nothing left to count.
+32. **A search jump stays on its match while the child writes** — same row of
+    the same record after twenty appended records.
+33. **Expanding tool output keeps the record the reader is on**, both ways.
+    Two fixture lessons live in this one: the first version called a tool pi
+    has **no** registered renderer for (`echo`), which draws identical rows
+    collapsed and expanded — the scenario passed against the defect. The
+    second version measured the height change off `linesKnown`, which counts
+    what a *walk* produced and therefore shrinks as groups grow. The fixture's
+    height is now measured off the builder directly, at a scroll past the
+    whole conversation, and the discriminating assertion is what the reader
+    can see.
+34. **A result landing under the anchored record does not move it.** The
+    sharpest one: the lines arrive *inside* the anchor's own group, below the
+    anchor row, and that group is never cached because its call is pending.
+    The row holds and the count grows.
+35. **A trim under the reader lands them on the oldest record left**, under
+    the marker, not following, repeatedly — the limitation above, pinned so it
+    cannot become something else quietly.
+36. **A rewrite under the reader returns them to the tail**, with no anchor
+    into the conversation that is gone left behind.
+37. **`g` holds the marker row, not the record under it.** A session too big
+    to page whole; `g`; then three more frames with no key and no append. The
+    marker and the row under it survive being re-resolved, which is the
+    fixed-point property stated as a test.
 
-- Per-frame cost for an anchored reader during appends, before and after,
-  at 400 resident records (expected: unchanged — the resolve is the walk the
-  build was already doing).
-- `g` on the real 50 MiB session (IV-0003 measured 1.6 s cold, 2 ms warm);
-  must not regress.
-- Cold search jump at full paging depth (IV-0003: 2 ms at 2000 resident).
+IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
+covers the zero-row clamp against the anchor unchanged, and passes — the
+release now happens in the builder-reported branch instead of the old clamp.
+
+### Fuzz (`npm run fuzz:session-view`)
+
+Three invariants added (following is exactly having nothing below the frame;
+an anchor names a resident record; an append does not move a reader who has
+stopped), plus the `poll` action that makes the third reachable.
+
+| | default (60 × 250) | deep (200 × 500) |
+|---|---|---|
+| result | clean | clean |
+| `anchored` | 4,121 | 29,030 |
+| `appendHeldAPlace` | 906 | 6,340 |
+| `historyLoaded` / `tailPaused` | 575 / 513 | 3,620 / 3,257 |
+| `capped` / `omissionMarker` | 107 / 149 | 548 / 750 |
+
+`appendHeldAPlace` counts the times invariant 5 ran with a non-empty top row,
+so it is the honest answer to whether the check has teeth rather than passing
+vacuously.
+
+The fuzz also found the one defect this implementation shipped and fixed: a
+`scrollRequest` left set by a frame that returned before composing the
+conversation (`follow=false lastScroll=0`, reached through a scope toggle that
+left nothing selected). Invariant 10 and the clear in `render` are its fix.
+
+### Measured, before and after
+
+`before` is the worktree at `6f6a143`, this branch's parent, with the same
+script. Node 26, this machine. The real session is 50.1 MiB — the same one
+IV-0003 measured — read only, through a synthetic `status.json` pointing at
+its path. The frame cost is a synthetic 400-record session with five records
+appended and consumed before each timed frame, 40 rounds; three repeats of the
+whole script are shown as a range because one run does not separate 2.4 from
+2.5 ms.
+
+| | before | after |
+|---|---|---|
+| frame while stopped, 400 resident, appends landing (median) | 2.44 – 2.52 ms | 2.19 – 2.75 ms |
+| same, worst of 40 | 4.9 – 7.7 ms | 5.1 – 6.9 ms |
+| `g` on the 50.1 MiB session, cold | 1598 ms | 1595 ms |
+| `g` warm | 1.5 ms | 1.5 ms |
+| cold search jump at that depth | 15 – 17 ms | 15 – 18 ms |
+| `G` back to the tail | 2 ms | 2 ms |
+
+Unchanged, which is the expected result and the reason the resolve was allowed
+to move into the builder: the anchored walk visits the same records the
+scroll-based walk did, from the same per-record cache, and stops on a record
+instead of on a line count.
+
+**400 resident is the worst case, not a middling one.** Holding a place makes
+the walk proportional to the reader's distance from the tail, which grows as
+the child writes — so the number that matters is the walk with appends
+landing. Appends only land when no history pages are held (IV-0003 parks the
+forward cursor otherwise), and a resident set above 400 records requires those
+pages. So "appends landing" and "more than 400 resident" are mutually
+exclusive, and the row above is the ceiling rather than a sample.
+
+Reproduction: recreate the script from the shape in the drift probe above with
+the three measurements (frame-during-append, `g` cold/warm, search jump),
+`git worktree add <dir> 6f6a143`, symlink `node_modules`, and run it in both
+trees against a session over 30 MiB from `~/.pi/agent/sessions/`.
+
+### Through a real pi, in tmux
+
+The harness drives the real component, but not pi's overlay, pi's terminal, or
+the 500 ms timer on a real clock. `pi 0.85.1`, a 160×44 tmux pane, the
+extension installed with `pi install <repo> -l` into a scratch project, and a
+synthetic run under the real `async-subagent-runs` root — so no child was
+spawned and no tokens were spent. Records appended from the shell between
+captures.
+
+| step | top row | indicator |
+|---|---|---|
+| `g` | MESSAGE-0 | ↓ 146 newer lines |
+| +5 records | MESSAGE-0 | ↓ 161 |
+| +5 records | MESSAGE-0 | ↓ 176 |
+| +5 records | MESSAGE-0 | ↓ 191 |
+| `G` | (newest) MESSAGE-74 | none |
+| `u` `u` | MESSAGE-52 | — |
+| +10 records | MESSAGE-52 | ↓ 64 |
+| `G` | (newest) MESSAGE-84 | none |
+
+Reproduction: create the run directory under
+`$TMPDIR/pi-subagents-uid-<uid>/async-subagent-runs/<name>/status.json` with a
+`cwd` that is the scratch project's **resolved** path (`pwd -P` — on macOS
+`/tmp` is a symlink and the scope filter compares the recorded cwd, which cost
+one confused capture), `f` to widen to project scope, `r` to rescan. Delete
+the run directory afterwards: it is inside the root the user's own hub scans.
+
+### Probes kept for their answers
+
+Not committed; recreate from the drift probe's shape. Each answered a question
+the design could not answer by reading.
+
+- **A — `g` on a paged session (700 records, 4 KiB padding).** Top row 0,
+  marker absent because it reached byte zero, count frozen at 2078 with
+  `tail paused`, all of it unchanged across an append. This is the case where
+  IV-0003's parked cursor already prevented the drift, and it is why the
+  defect is a small-session one.
+- **B — the count climbs (60 records).** 158 → 173 → 188 across two appends
+  with the top row on 0, then `d` to the bottom resumes following on the
+  newest record.
+- **D — the trim (400 records).** Top row 0 → 50 with the marker appearing,
+  still not following.
+- **E — the rewrite (60 → 30 records).** `attachments` 1 → 2, the anchor given
+  up, the new file's newest record drawn. Also the probe that showed the pane
+  only notices at the frame: reading the fields before rendering shows the old
+  place, which is what a `requestRender` the host has not answered yet means,
+  and what scenario 36 had to be written around.
+- **The ceiling (2600 records, 3 KiB padding).** `g` lands on the marker row
+  with `line = −1` and holds it across three further frames. Without the
+  `−1` convention the marker fell off the screen one frame after `g`.
 
 ## Review plan
 
@@ -378,21 +609,79 @@ differentiated angles on the third (state machine; builder; every claim the
 footer and marker make), with the fuzz extended first so the reviewers have
 its coverage report to argue with.
 
-Questions to put to the reviewers explicitly, because the design answers
-them and the answers are the kind that turn out to be wrong:
+### The four questions, answered against the implementation
 
-- Is there a path that sets `follow` without clearing the anchor, or clears
-  the anchor without releasing pages?
-- Can the anchor name a record whose group renders zero rows, and what does
-  the top row of the frame show then?
-- Does a group that shrinks to fewer lines than `anchor.line` leave the
-  viewport above the group, and is the re-anchor from the frame enough?
-- Is the attachment counter enough to tell a trim from a reset in every
-  path that replaces record objects, including `releaseHistory` followed by
-  the poll the hub did not request?
+Answered here so a reviewer starts by attacking an answer rather than
+rediscovering the question. Each is the kind that turns out to be wrong, so
+each says what it rests on.
+
+**Is there a path that sets `follow` without clearing the place, or clears the
+place without releasing pages?** `follow` is a getter over the two position
+fields, so the first half cannot happen by construction. Every path that
+clears a place releases or has nothing to release: the width change, `G`,
+`scrollChat` reaching zero and `jumpToMatch` landing on the tail all call
+`releaseHistory` (via `returnToTail`); the builder-reported tail branch calls
+it whenever the pane had a place; `select` and `attachTail` discard the whole
+`SessionTail`. The one that does not call it is the attachment-change reset —
+and it cannot need to, because `attachments` is incremented in the same block
+of `poll()` that sets `historyPages = 0`. An attachment change *is* a release.
+The fuzz's own "following must never hold pages" ran clean across 200 × 500
+steps on top of that argument.
+
+**Can the anchor name a record whose group renders zero rows?** Not from the
+pane, which only ever stores an anchor the builder reported, and the report
+requires `span.start <= windowStart < span.end` — impossible for an empty
+span. If one arrived anyway, the resolve clamps `line` into `[−1, 0]` and
+lands on the first row below the empty group. So the answer is "no, and it is
+handled": the guard is defensive rather than load-bearing, which is worth a
+reviewer checking, because the zero-row shape is exactly IV-0003's known
+limitation and it does occur.
+
+**Does a group that shrinks below `anchor.line` leave the viewport above the
+group?** No. `clamp(anchor.line, −1, max(0, height − 1))` keeps the row inside
+the group, or on the marker above it, and the frame reports the clamped
+position back so the next frame resolves without clamping. Scenario 33
+exercises the shrink through `x`; scenario 34 exercises the grow, which is the
+direction that moves lines *into* the anchor's own group.
+
+**Is the attachment counter enough to tell a trim from a reset?** It
+increments in exactly one place — the reset block in `poll()` — and that block
+is the only code that clears `records`. `releaseHistory` reaches it through
+`started = false; poll()`, and so does `loadOlderPage`'s identity-mismatch
+path; the 400-record trim splices instead and correctly does not touch it. The
+one gap by construction: a *new* `SessionTail` restarts the count at zero, so
+a stale anchor could collide with a fresh tail's first attachment — except
+`attachTail` gives the place up in the same breath, which is scenario 19's
+rule and the reason it exists. Scenario 36 pins the rewrite half.
 
 ## Revision notes
 
 - Created from a UX report ("after `g`, the view keeps shifting down as the
   subagent logs") and a headless reproduction that showed the same drift for
   every scrolled-back position, not only `g`.
+- Implemented. Three decisions moved during implementation, and one defect was
+  found by the harness rather than by reading:
+  - **The resolve moved into the builder**, which this document had listed as
+    an optimisation to consider and which turned out to be the only correct
+    place: resolving outside it is off by the marker row and the popped
+    trailing blanks, which is a smaller drift than the one being fixed and a
+    harder one to see. Moving it in is what makes append invariance exact and
+    the resolve a fixed point.
+  - **`line = −1` names the marker row**, a convention this document did not
+    have. Without it the row that admits there is more above fell off the
+    screen one frame after `g` — IV-0003 invariant 4, broken by the fix to
+    something else.
+  - **`chatScroll` became two fields, not zero.** A motion is a quantity that
+    only a frame can place, so `scrollRequest` carries it for exactly one
+    frame and `lastScroll` carries what the last frame resolved, which is what
+    a delta is measured against and what the indicator counts. `follow` is a
+    getter over having neither.
+  - The fuzz found a `scrollRequest` that outlived its frame when the pane
+    returned early with nothing selected, which is invariant 10 and a one-line
+    clear in `render`.
+- One limitation recorded rather than fixed: a reader standing on the oldest
+  record of a session pinned at the 400-record cap is standing on records the
+  trim is dropping, and moves to the oldest one left. Both alternatives are
+  the failures IV-0003 measured.
+- Gauntlet not yet run. The review plan above is the next step, and the four
+  questions are answered rather than open.

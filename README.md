@@ -37,6 +37,11 @@ goes to the very start in one press — on a 50 MiB session that is about a
 second, and instant afterwards. The pane holds 1600 records of history, and
 where a conversation is longer than that it says so: `y` copies the session
 path and pi opens the whole thing.
+Wherever you stop, you stay: the pane holds your place by the record you are
+reading, so a child that keeps writing adds to the bottom instead of walking
+you down its conversation. The `↓ N newer lines` count is what moves. Only you
+move the view — scrolling, a search jump, or `G`.
+
 Returning to the live tail — `G`, or simply scrolling back down — hands the
 pages back, so nothing accumulates behind you. While you are reading history
 the pane stops consuming the child's new output and says `tail paused`; `G`

@@ -9,10 +9,14 @@
 // and asserts the pane's invariants after EVERY action. Seeds are explicit, so
 // a violation replays exactly — pass the seed as the first argument.
 //
-// What it does NOT cover: the 500 ms poll timer never fires, because the step
-// loop never yields. Everything here is the synchronous interleaving of keys,
-// renders and writes; the timer's interleavings belong to the scenario suite,
-// which sleeps for them. Saying so beats implying coverage that is not here.
+// The 500 ms poll timer never fires, because the step loop never yields — so
+// the loop models its consuming half as an action of its own (`poll`, the
+// tail's read plus the memo invalidation the timer pairs with it). Without it
+// a child's appends only land at re-attachment, and the invariant that appends
+// do not move a reader who has stopped would never be reached at all. What is
+// still NOT covered is the rest of the timer's body (live output, usage, acks)
+// and the real interleaving of an asynchronous poll against a keypress; those
+// belong to the scenario suite, which sleeps for them.
 //
 // Its first two runs found bugs in its own assertions rather than in the code —
 // a writer model that abandoned half-written lines, and a claim about the
@@ -67,7 +71,7 @@ interface Violation { seed: number; step: number; action: string; invariant: str
 const violations: Violation[] = [];
 /** A fuzz that never reaches the interesting states proves nothing, so it
  * reports what it reached alongside what it found. */
-const coverage = { historyLoaded: 0, capped: 0, truncatedHead: 0, tailPaused: 0, omissionMarker: 0, unreadableEntries: 0, scrolledUp: 0, searchMatched: 0, missingFile: 0 };
+const coverage = { historyLoaded: 0, capped: 0, truncatedHead: 0, tailPaused: 0, omissionMarker: 0, unreadableEntries: 0, scrolledUp: 0, searchMatched: 0, missingFile: 0, anchored: 0, appendHeldAPlace: 0 };
 
 function run(seed: number, steps: number): void {
 	const random = seeded(seed);
@@ -118,12 +122,17 @@ function run(seed: number, steps: number): void {
 		root,
 	);
 	const state = hub as unknown as {
-		chatScroll: number;
+		lastScroll: number;
+		chatAnchor?: { record: object; line: number };
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
-		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[] };
+		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
+	/** What the last frame put at the top of the pane, and the place it was
+	 * holding when it did. An append must move neither. */
+	let heldRow: string | undefined;
+	let heldAnchor: { record: object; line: number } | undefined;
 	const recent: string[] = [];
 	const violation = (step: number, action: string, invariant: string, detail: string): void => {
 		if (violations.length < 40) violations.push({ seed, step, action, invariant, detail: `${detail} | last actions: ${recent.join(" → ")}` });
@@ -152,10 +161,17 @@ function run(seed: number, steps: number): void {
 			let action = "";
 			try {
 				if (roll >= 0.72 && roll < 0.97) finishLine();
-				if (roll < 0.62) {
+				if (roll < 0.55) {
 					const key = KEYS[Math.floor(random() * KEYS.length)]!;
 					action = `key ${JSON.stringify(key)}`;
 					hub.handleInput(key);
+				} else if (roll < 0.62) {
+					// The timer's consuming half, which is how a child's words
+					// reach a pane nobody is pressing keys at. `invalidate` is
+					// the pane's own public hook and is what the timer pairs
+					// the read with.
+					action = "poll";
+					if (state.tail?.poll()) hub.invalidate();
 				} else if (roll < 0.72) {
 					// A cancelled search runs no jump, so it leaves the previous
 					// match set exactly as it was — stale records included, which
@@ -223,23 +239,52 @@ function run(seed: number, steps: number): void {
 			if (state.tail?.historyCapped) coverage.capped++;
 			if (state.tail?.truncatedHead) coverage.truncatedHead++;
 			if ((state.tail?.skippedEntries ?? 0) > 0) coverage.unreadableEntries++;
-			if (state.chatScroll > 0) coverage.scrolledUp++;
+			if (state.lastScroll > 0) coverage.scrolledUp++;
+			if (state.chatAnchor !== undefined) coverage.anchored++;
 			if (state.searchMatches.length > 0) coverage.searchMatched++;
 			if (text.includes("tail paused")) coverage.tailPaused++;
 			if (text.includes("earlier conversation omitted")) coverage.omissionMarker++;
 			if (text.includes("no longer on disk")) coverage.missingFile++;
 
-			// The pane's own definition of following.
-			if (state.follow !== (state.chatScroll === 0)) {
-				violation(step, action, "follow === (chatScroll === 0)", `follow=${state.follow} chatScroll=${state.chatScroll}`);
+			// The pane's own definition of following. `follow` is derived from
+			// having no place, so it cannot disagree with itself; what it CAN
+			// disagree with is the frame, which is the pair that matters — a
+			// pane that says it is following while the frame has lines below
+			// it, or holds a place the frame put on the tail.
+			if (state.follow !== (state.lastScroll === 0)) {
+				violation(step, action, "following is exactly having nothing below the frame", `follow=${state.follow} lastScroll=${state.lastScroll}`);
 			}
+			// A place names a record, and a record the tail no longer holds is
+			// not a place. Checked after the frame, which is where an anchor
+			// the trim ate is resolved onto the oldest record left.
+			if (state.chatAnchor !== undefined && state.tail && !state.tail.records.includes(state.chatAnchor.record as never)) {
+				violation(step, action, "an anchor names a resident record", `line=${state.chatAnchor.line} records=${state.tail.records.length}`);
+			}
+			// IV-0004, the invariant this pane was rebuilt for: an append moves
+			// the bottom, not the reader. Only where the place itself survived
+			// — a trim that ate the anchored record legitimately moves them to
+			// the oldest one left, and a resize legitimately returns them to
+			// the tail.
+			const appendOnly = action.startsWith("child wrote") || action === "half a line flushed" || action === "poll";
+			const anchor = state.chatAnchor;
+			if (appendOnly && heldAnchor !== undefined && anchor !== undefined
+				&& anchor.record === heldAnchor.record && anchor.line === heldAnchor.line) {
+				const topRow = frame[2];
+				if (topRow !== heldRow) {
+					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `top row moved: ${JSON.stringify((heldRow ?? "").slice(0, 40))} → ${JSON.stringify((topRow ?? "").slice(0, 40))}`);
+				} else if ((topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
+			}
+			// `frame` is [header, "", ...body] for these rows: the fuzz's runs
+			// are all `running`, which is the state that carries no reason row.
+			heldRow = frame[2];
+			heldAnchor = anchor === undefined ? undefined : { record: anchor.record, line: anchor.line };
 			// The parking rule. Following while pages are held means the forward
 			// cursor is stopped and the pane believes it is live: the frozen
 			// transcript three review rounds were spent on.
 			if (state.follow && state.tail?.historyLoaded) {
 				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
 			}
-			if (state.chatScroll < 0) violation(step, action, "chatScroll >= 0", `${state.chatScroll}`);
+			if (state.lastScroll < 0) violation(step, action, "the count below the frame is never negative", `${state.lastScroll}`);
 			// The cursor is an index into a set the tail can shorten under it, so
 			// pressing n/N proves nothing unless where it lands is checked. Only
 			// after a jump: between jumps the set is allowed to hold records the
@@ -252,7 +297,7 @@ function run(seed: number, steps: number): void {
 					const resident = new Set(state.tail.records as object[]);
 					const stale = state.searchMatches.filter(m => !resident.has(m)).length;
 					violation(step, action, "after a jump the match under the cursor is resident",
-						`cursor=${state.searchCursor}/${state.searchMatches.length} stale=${stale} records=${state.tail.records.length} scroll=${state.chatScroll} follow=${state.follow} historyLoaded=${state.tail.historyLoaded}`);
+						`cursor=${state.searchCursor}/${state.searchMatches.length} stale=${stale} records=${state.tail.records.length} scroll=${state.lastScroll} follow=${state.follow} historyLoaded=${state.tail.historyLoaded}`);
 				}
 			}
 			// pi throws on any rendered row wider than the terminal.
