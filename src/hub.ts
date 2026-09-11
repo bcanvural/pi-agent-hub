@@ -1693,11 +1693,15 @@ export class AgentHubComponent {
 			// scrolled off the top. Snapping to the group's first row puts the
 			// record they were reading at the top of the pane, whole. The
 			// marker row stays the marker row.
-			if (this.chatAnchor !== undefined && this.chatAnchor.line > 0) {
-				this.chatAnchor = { record: this.chatAnchor.record, line: 0 };
+			const held = this.chatAnchor;
+			if (held !== undefined && held.line > 0) {
+				this.chatAnchor = { record: held.record, line: 0 };
 			}
-			// A motion in flight from that place moves from the snapped row.
-			if (this.scrollRequest?.from !== undefined && this.chatAnchor !== undefined) {
+			// A motion in flight from that place moves from the snapped row. One
+			// from somewhere else — a search landing is measured from its match
+			// — is left alone: re-basing it here moved the jump back to the
+			// place the search had left.
+			if (this.scrollRequest?.from !== undefined && this.scrollRequest.from === held && this.chatAnchor !== undefined) {
 				this.scrollRequest = { from: this.chatAnchor, lines: this.scrollRequest.lines };
 			}
 			this.expandedTools = !this.expandedTools;
@@ -1917,9 +1921,15 @@ export class AgentHubComponent {
 			// Two presses before one frame accumulate on each other, which is
 			// what a held key does. Either kind that accumulates to the tail is
 			// at the tail — a relative one only while the frame's count is still
-			// true, which a keypress does not change.
+			// true, which a keypress does not change, AND only when it is
+			// measured from the frame's own place. A search landing is the other
+			// kind of relative request: from the match, which the frame's count
+			// knows nothing about. Comparing that count against it landed a `d`
+			// pressed inside the debounce after `/…⏎` on the tail, and the jump
+			// was gone under a notice that still said `match 1/1`.
 			const lines = pending.lines + delta;
-			if (pending.from === undefined ? lines <= 0 : this.reachesTail(lines)) return this.landOnTail();
+			const fromThisFrame = pending.from === undefined || pending.from === this.chatAnchor;
+			if (pending.from === undefined ? lines <= 0 : fromThisFrame && this.reachesTail(lines)) return this.landOnTail();
 			this.scrollRequest = { ...pending, lines };
 		} else if (this.chatAnchor !== undefined) {
 			// From the place, not from `lastScroll`: that number is the last

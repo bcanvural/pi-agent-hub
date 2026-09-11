@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
 **Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed three times: a cold read of the diff (four defects), then two adversarial rounds by a second model with probes and a live exchange (five defects, then four more plus two of this document's justifications shown false), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed four times: a cold read of the diff (four defects), then three adversarial rounds by a second model with probes and a live exchange (five defects; four more plus two of this document's justifications shown false; then one defect in the fixes themselves), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -257,7 +257,14 @@ stale is a consuming poll or a change of every group's height, and that is
 what `frameStale` records: set by `invalidate()` (the timer's poll, `x`),
 cleared when a frame is built, untouched by a motion. `reachesTail(lines)` is
 `!frameStale && lastScroll + lines <= 0`; when it holds, the press lands now.
-Scenario 43. What remains is the honest form of the exception: after `x` with
+Scenario 43. **It is valid only for a request measured from the frame's own
+place.** There are two kinds of relative request — a motion, from
+`chatAnchor`, and a search landing, from its match — and `lastScroll` knows
+nothing about the second. The third review found the code did not tell them
+apart: `d` inside the debounce after `/…⏎` compared the previous place's count
+and landed on the tail with the jump gone, and `x` re-based the landing to the
+place the search had left. Both apply only when the pending `from` *is* the
+anchor (reference identity; every motion is created from it). Scenario 47. What remains is the honest form of the exception: after `x` with
 pages held, a `d` that reaches the tail goes through the builder and the
 reattaching read is the next poll's, ≤ 500 ms.
 
@@ -287,7 +294,15 @@ records consumed inside the debounce put the match **off the screen** under a
 notice that still said `match 1/1`, and with several matches `n` steps to a
 different one. `bottomOffsetOfRecord` is still computed, for one thing only:
 whether the landing is the tail (`offset − viewHeight <= 0`), which keeps
-IV-0003's match-set rebuild on that path. Scenario 44.
+IV-0003's match-set rebuild on that path. Scenario 44. That decision is in
+raw rows and the landing is in the builder's popped coordinates, so they can
+disagree by the newest record's trailing blank rows when the match is the
+oldest resident record: raw says anchored, the builder clamps to the tail and
+releases without the rebuild. Raised with the reviewer, who showed it is not
+new — the absolute request of `48d8c45` clamped in the same coordinates the
+same way — and needs a resident set of ≥ 400 records rendering fewer rows than
+a pane, IV-0003's zero-row shape; the harm is a stale match set that lazy
+pruning reports on the next `n`. Recorded; not fixed.
 
 **`render` clears the request, not the pane.** A frame that returns before it
 composes the conversation — nothing selected, a workflow coordinator shell —
@@ -570,13 +585,14 @@ Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
 ### Harness scenarios (`npm run test:session-view`)
 
-Seventeen added, 29 → 46. Eight are the fixtures for the decisions above; two
+Eighteen added, 29 → 47. Eight are the fixtures for the decisions above; two
 (38, 39) for what the cold read of the first implementation found, failing at
 `aeca7fc`; three (40–42, plus 38's last assertion) for what the first
 adversarial round found, failing at `48d8c45` — each verified in a worktree at
 that commit with this file copied in; four (43–46, plus 41 given teeth) for
 what the second round found, each verified to fail with its own fix reverted
-in a copy of the tree.
+in a copy of the tree; one (47) for the third round's finding in those fixes,
+shown failing before its fix was applied.
 
 **Seven of the first eight fail at `6f6a143`, this branch's parent, and pass here.**
 Verified by copying this file into a worktree at that commit, renaming
@@ -675,6 +691,12 @@ it covers was added in response to a frame that lost the marker.
     that is not the first span, which scenario 37 does not reach; fails with
     non-first spans shifted by two, a mutation the reviewer showed passed
     everything else.
+
+47. **A key inside the debounce after a search landing moves from the
+    match.** From the tail, search then `d` with no frame between: not the
+    tail, a few records below the match. Then `J`: the match's own group.
+    From a place near the tail, search then `x`: the match still on screen.
+    Before the fix the first landed on the tail with the jump discarded.
 
 IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
 covers the zero-row clamp against the anchor unchanged, and passes — the
@@ -979,5 +1001,15 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
     the debounce lands at the top (the accepted trim jump, one frame early);
     the tail-landing check is one row off if the `reason` row appears
     between frames while the memo lives (cosmetic).
+- Adversarial round three: the same reviewer, against the round-two commit,
+  asked only what it could break in the round-two changes. One finding, in
+  those changes: the keypress-time tail landing and the `x` re-base assumed a
+  pending relative request was measured from the frame's own anchor, and the
+  new relative search landing is not — `d` in the debounce after a search
+  discarded the jump onto the tail. Both now apply only when the pending
+  `from` is the anchor. Scenario 47, shown failing first. The reviewer also
+  confirmed the raw-versus-builder disagreement in the search landing's tail
+  decision predates the relative landing (recorded above, not fixed), and
+  found the `frameStale` sites and the `render` release otherwise sound.
 - The pi-subagents gauntlet with escalating third-party models has not been
   run. The review plan above stands.

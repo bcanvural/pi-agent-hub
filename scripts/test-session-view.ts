@@ -1877,5 +1877,49 @@ await scenario("a page up lands exactly a page above, on a frame with the marker
 	}
 });
 
+// ── Adversarial round 3 (the same reviewer, against 8d22478) ────────────────
+
+// 47 ── R3-F1. Two round-two sites assumed a pending relative request was
+// measured from the frame's own place — `reachesTail` compares `lastScroll`
+// against it, and `x` re-bases it to the anchor. The relative search landing
+// is the second kind of relative request, measured from the match, and the
+// code did not tell them apart: `d` inside the debounce after `/…⏎` compared
+// the previous place's count and landed on the tail, throwing the jump away
+// under a notice that still said `match 1/1`; `x` moved the jump back to the
+// pre-search place. Both apply only to a request from the frame's own anchor.
+await scenario("a key inside the debounce after a search landing moves from the match", root => {
+	const { hub } = anchoredHub(root, "nudge", 300);
+	const search = (): void => { for (const key of ["/", "M", "E", "S", "S", "A", "G", "E", "-", "4", "2", "\r"]) hub.handleInput(key); };
+	try {
+		// From the tail: find it, then nudge down half a pane before the frame.
+		hub.render(120);
+		search();
+		hub.handleInput("d");
+		hub.render(120);
+		assert.equal(place(hub).follow, false, "d after a landing is a motion from the match, not a landing on the tail");
+		const nudged = topId(hub)!;
+		assert(nudged >= 42 && nudged - 42 <= 5, `and half a pane below the match is a few records on (top ${nudged})`);
+
+		// From the tail: find it, then one row down before the frame.
+		hub.handleInput("G");
+		hub.render(120);
+		search();
+		hub.handleInput("J");
+		assert.equal(topId(hub), 42, "one row down from the match's first row is still its group");
+		assert.equal(place(hub).follow, false, "and not the tail");
+
+		// From a place near the tail: find it, then expand before the frame.
+		hub.handleInput("G");
+		hub.render(120);
+		hub.handleInput("u");
+		hub.render(120);
+		search();
+		hub.handleInput("x");
+		assert(hub.render(120).join("\n").includes("MESSAGE-42"), "x keeps the jump on the match, not the place the search left");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
