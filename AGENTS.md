@@ -83,7 +83,14 @@ history.
    that silently stops — measured on an attempt that did exactly that. What
    invalidates a cached record must be that record's own inputs; a global "the
    results changed" counter re-renders every resident record on every tool
-   call, which is the cost the cache exists to avoid.
+   call, which is the cost the cache exists to avoid. **A reader's place is a
+   record, never a line count**: a distance from the newest line is measured
+   against a bottom the child moves, so every append walked a stopped reader
+   one row further down their own conversation — `g` put the first record at
+   the top and three appends left it at MESSAGE-15. The builder resolves
+   that place in the coordinates it draws in and reports back the row it
+   actually drew; resolving it anywhere else drifts by the pane's own
+   furniture, every frame.
 6. **Honest labels.** The action row must say what actually happened —
    delivered vs queued vs parked vs view-only — and a notice about run A must
    never display under run B. When state can't be known, say unknown; never
@@ -121,7 +128,7 @@ history.
 |---|---|
 | `src/index.ts` | extension entry: registers `/hub`, mounts the overlay |
 | `src/hub.ts` | the panel: list, chat pane, composer, modes, actions, notices |
-| `src/session-view.ts` | SessionTail (incremental JSONL reader, backward pager) + windowed rendering through pi's components |
+| `src/session-view.ts` | SessionTail (incremental JSONL reader, backward pager) + windowed rendering through pi's components; resolves the reader's anchor |
 | `src/runs.ts` | run discovery: filtered scan of the artifact root, one row per step |
 | `src/rpc.ts` | client for pi-subagents' `subagents:rpc:v1:*` bridge |
 | `src/control-files.ts` | capability/ack readers + fallback inbox writers |

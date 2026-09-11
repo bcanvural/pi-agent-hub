@@ -9,10 +9,14 @@
 // and asserts the pane's invariants after EVERY action. Seeds are explicit, so
 // a violation replays exactly — pass the seed as the first argument.
 //
-// What it does NOT cover: the 500 ms poll timer never fires, because the step
-// loop never yields. Everything here is the synchronous interleaving of keys,
-// renders and writes; the timer's interleavings belong to the scenario suite,
-// which sleeps for them. Saying so beats implying coverage that is not here.
+// The 500 ms poll timer never fires, because the step loop never yields — so
+// the loop models its consuming half as an action of its own (`poll`, the
+// tail's read plus the memo invalidation the timer pairs with it). Without it
+// a child's appends only land at re-attachment, and the invariant that appends
+// do not move a reader who has stopped would never be reached at all. What is
+// still NOT covered is the rest of the timer's body (live output, usage, acks)
+// and the real interleaving of an asynchronous poll against a keypress; those
+// belong to the scenario suite, which sleeps for them.
 //
 // Its first two runs found bugs in its own assertions rather than in the code —
 // a writer model that abandoned half-written lines, and a claim about the
@@ -67,7 +71,7 @@ interface Violation { seed: number; step: number; action: string; invariant: str
 const violations: Violation[] = [];
 /** A fuzz that never reaches the interesting states proves nothing, so it
  * reports what it reached alongside what it found. */
-const coverage = { historyLoaded: 0, capped: 0, truncatedHead: 0, tailPaused: 0, omissionMarker: 0, unreadableEntries: 0, scrolledUp: 0, searchMatched: 0, missingFile: 0 };
+const coverage = { historyLoaded: 0, capped: 0, truncatedHead: 0, tailPaused: 0, omissionMarker: 0, unreadableEntries: 0, scrolledUp: 0, searchMatched: 0, missingFile: 0, anchored: 0, appendHeldAPlace: 0 };
 
 function run(seed: number, steps: number): void {
 	const random = seeded(seed);
@@ -118,12 +122,21 @@ function run(seed: number, steps: number): void {
 		root,
 	);
 	const state = hub as unknown as {
-		chatScroll: number;
+		lastScroll: number;
+		chatAnchor?: { record: object; line: number };
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
-		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[] };
+		scrollRequest?: { from?: object; lines: number };
+		chatMemo?: { lines: string[]; anchor?: { record: object; line: number } };
+		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
+	/** What the last frame put at the top of the pane, and the place it was
+	 * holding when it did. An append must move neither. */
+	let heldRow: string | undefined;
+	let heldLines: string[] | undefined;
+	let heldWidth = 0;
+	let heldAnchor: { record: object; line: number } | undefined;
 	const recent: string[] = [];
 	const violation = (step: number, action: string, invariant: string, detail: string): void => {
 		if (violations.length < 40) violations.push({ seed, step, action, invariant, detail: `${detail} | last actions: ${recent.join(" → ")}` });
@@ -152,10 +165,17 @@ function run(seed: number, steps: number): void {
 			let action = "";
 			try {
 				if (roll >= 0.72 && roll < 0.97) finishLine();
-				if (roll < 0.62) {
+				if (roll < 0.55) {
 					const key = KEYS[Math.floor(random() * KEYS.length)]!;
 					action = `key ${JSON.stringify(key)}`;
 					hub.handleInput(key);
+				} else if (roll < 0.62) {
+					// The timer's consuming half, which is how a child's words
+					// reach a pane nobody is pressing keys at. `invalidate` is
+					// the pane's own public hook and is what the timer pairs
+					// the read with.
+					action = "poll";
+					if (state.tail?.poll()) hub.invalidate();
 				} else if (roll < 0.72) {
 					// A cancelled search runs no jump, so it leaves the previous
 					// match set exactly as it was — stale records included, which
@@ -188,13 +208,25 @@ function run(seed: number, steps: number): void {
 				} else if (roll < 0.94) {
 					width = WIDTHS[Math.floor(random() * WIDTHS.length)]!;
 					action = `resize ${width}`;
-				} else if (roll < 0.97) {
+				} else if (roll < 0.965) {
 					action = "rewrite in place";
 					unfinished = undefined;
 					const fresh = [JSON.stringify({ type: "session-info", id: "rewritten" })];
 					const base = next + 10_000;
 					for (let index = 0; index < 300; index++) fresh.push(message(base + index));
 					next = base + 300;
+					fs.writeFileSync(file, `${fresh.join("\n")}\n`);
+				} else if (roll < 0.97) {
+					// Past the attach window, so a `g` or a page load on the new
+					// file holds pages — the shape in which a rewrite detected
+					// inside `loadOlderPage` once left the pane following with
+					// the cursor parked. Rare, because it writes 4 MiB.
+					action = "rewrite in place, large";
+					unfinished = undefined;
+					const fresh = [JSON.stringify({ type: "session-info", id: "rewritten-large" })];
+					const base = next + 10_000;
+					for (let index = 0; index < 1100; index++) fresh.push(message(base + index, "r".repeat(4000)));
+					next = base + 1100;
 					fs.writeFileSync(file, `${fresh.join("\n")}\n`);
 				} else {
 					action = "vanish and recreate";
@@ -223,15 +255,60 @@ function run(seed: number, steps: number): void {
 			if (state.tail?.historyCapped) coverage.capped++;
 			if (state.tail?.truncatedHead) coverage.truncatedHead++;
 			if ((state.tail?.skippedEntries ?? 0) > 0) coverage.unreadableEntries++;
-			if (state.chatScroll > 0) coverage.scrolledUp++;
+			if (state.lastScroll > 0) coverage.scrolledUp++;
+			if (state.chatAnchor !== undefined) coverage.anchored++;
 			if (state.searchMatches.length > 0) coverage.searchMatched++;
 			if (text.includes("tail paused")) coverage.tailPaused++;
 			if (text.includes("earlier conversation omitted")) coverage.omissionMarker++;
 			if (text.includes("no longer on disk")) coverage.missingFile++;
 
-			// The pane's own definition of following.
-			if (state.follow !== (state.chatScroll === 0)) {
-				violation(step, action, "follow === (chatScroll === 0)", `follow=${state.follow} chatScroll=${state.chatScroll}`);
+			// The pane's own definition of following. `follow` is derived from
+			// having no place, so it cannot disagree with itself; what it CAN
+			// disagree with is the frame, which is the pair that matters — a
+			// pane that says it is following while the frame has lines below
+			// it, or holds a place the frame put on the tail.
+			if (state.follow !== (state.lastScroll === 0)) {
+				violation(step, action, "following is exactly having nothing below the frame", `follow=${state.follow} lastScroll=${state.lastScroll}`);
+			}
+			// A place names a record, and a record the tail no longer holds is
+			// not a place. Checked after the frame, which is where an anchor
+			// the trim ate is resolved onto the oldest record left.
+			if (state.chatAnchor !== undefined && state.tail && !state.tail.records.includes(state.chatAnchor.record as never)) {
+				violation(step, action, "an anchor names a resident record", `line=${state.chatAnchor.line} records=${state.tail.records.length}`);
+			}
+			// IV-0004, the invariant this pane was rebuilt for: an append moves
+			// the bottom, not the reader. Only where the place itself survived
+			// — a trim that ate the anchored record legitimately moves them to
+			// the oldest one left, and a resize legitimately returns them to
+			// the tail.
+			// Two versions of this check proved nothing. The first compared the
+			// panel's third row, which is the stats strip. The second compared
+			// the window's first line only when the anchor was unchanged — so a
+			// builder that drifted AND reported the drifted place was never
+			// looked at (an injected one-row drift passed 20 × 250 clean) — and
+			// counted a memo compared with itself as coverage, because a write
+			// the tail has not consumed rebuilds nothing.
+			//
+			// So: after an append-only step, if the record the reader held is
+			// still resident, the PLACE must be the same — record and line — and
+			// then the row under it. Coverage counts only frames that were
+			// actually rebuilt. A third version exempted frames whose `atOldest`
+			// flipped, reasoning that the marker row and the trailing-blank pop
+			// are a legitimate one-row shift; measured over 30,000 steps the
+			// exemption fired ten times and excused nothing, and dropping it
+			// stayed clean, so it is gone: an exemption that never bites costs
+			// coverage and proves the reasoning was never tested.
+			const appendOnly = action.startsWith("child wrote") || action === "half a line flushed" || action === "poll";
+			const anchor = state.chatAnchor;
+			const topRow = state.chatMemo?.lines[0];
+			const rebuilt = state.chatMemo !== undefined && state.chatMemo.lines !== heldLines;
+			const heldResident = heldAnchor !== undefined && state.tail !== undefined && state.tail.records.includes(heldAnchor.record as never);
+			if (appendOnly && heldResident && width === heldWidth) {
+				if (anchor === undefined || anchor.record !== heldAnchor!.record || anchor.line !== heldAnchor!.line) {
+					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `the place changed: line ${heldAnchor!.line} → ${anchor === undefined ? "following" : `line ${anchor.line}${anchor.record === heldAnchor!.record ? "" : " of another record"}`}`);
+				} else if (topRow !== heldRow) {
+					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `top row moved: ${JSON.stringify((heldRow ?? "").slice(0, 40))} → ${JSON.stringify((topRow ?? "").slice(0, 40))}`);
+				} else if (rebuilt && (topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
 			}
 			// The parking rule. Following while pages are held means the forward
 			// cursor is stopped and the pane believes it is live: the frozen
@@ -239,7 +316,69 @@ function run(seed: number, steps: number): void {
 			if (state.follow && state.tail?.historyLoaded) {
 				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
 			}
-			if (state.chatScroll < 0) violation(step, action, "chatScroll >= 0", `${state.chatScroll}`);
+			if (state.lastScroll < 0) violation(step, action, "the count below the frame is never negative", `${state.lastScroll}`);
+			// Honest labels (AGENTS.md 6): the marker offers the move the tail
+			// actually allows. A frame drawn while pages were held describes a
+			// tail that no longer has them the moment it releases, and the
+			// marker's last clause is built from exactly that — so a cached
+			// frame can go on telling the reader paging is exhausted when a
+			// page is what they can now ask for.
+			if (state.tail !== undefined && (text.includes("scroll up for more") || text.includes("y copies the path"))) {
+				const offersPage = text.includes("scroll up for more");
+				const allowsPage = state.tail.truncatedHead && !state.tail.historyCapped;
+				if (offersPage !== allowsPage) {
+					violation(step, action, "the marker offers the move the tail allows", `offers=${offersPage} truncatedHead=${state.tail.truncatedHead} capped=${state.tail.historyCapped}`);
+				}
+			}
+			// A motion is answered by exactly one frame, and that frame has been
+			// drawn. The parking check above only catches a request left set
+			// while `lastScroll` is 0; an anchored pane whose request a frame
+			// swallowed without answering escapes it.
+			if (state.scrollRequest !== undefined) {
+				violation(step, action, "a motion is answered by exactly one frame", `request of ${state.scrollRequest.lines} rows outlived its frame`);
+			}
+			// IV-0004's fixed-point claim, executable: a frame with no keypress
+			// and no append draws the same frame, from the same place.
+			//
+			// Forced through a rebuild, because an unchanged memo is a hit by
+			// definition and proves nothing — which is exactly how scenario 37
+			// passed with the marker-row convention deleted, and why the
+			// gauntlet round that found it recommended this check. Guarded on
+			// being anchored rather than on the marker: `-1` is the case that
+			// escaped, `> 0` would catch a group-shrink drift, `0` a wrong
+			// record. Nothing needs restoring on success — the redraw is
+			// byte-identical, `invalidate()` sets `frameStale` and the build
+			// clears it — so the bookkeeping above still describes the frame the
+			// step actually drew.
+			if (state.chatAnchor !== undefined && state.chatMemo !== undefined && state.chatMemo.lines.length > 0) {
+				const placeBefore = state.chatAnchor;
+				const scrollBefore = state.lastScroll;
+				const drawn = state.chatMemo.lines.join("\n");
+				try {
+					hub.invalidate();
+					hub.render(width);
+				} catch (error) {
+					violation(step, action, "render must never throw (invariant 1)", `on a forced re-resolve: ${(error as Error).message}`);
+					break;
+				}
+				const after = state.chatMemo;
+				const place = state.chatAnchor as { record: object; line: number } | undefined;
+				if (after === undefined || after.lines.join("\n") !== drawn
+					|| place === undefined || place.record !== placeBefore.record || place.line !== placeBefore.line
+					|| state.lastScroll !== scrollBefore) {
+					violation(step, action, "a re-resolved frame is the same frame (IV-0004)",
+						`place ${placeBefore.line}/${scrollBefore} → ${place === undefined ? "following" : `${place.line}/${state.lastScroll}`}; top ${JSON.stringify(drawn.split("\n")[0]?.slice(0, 40))} → ${JSON.stringify(after?.lines[0]?.slice(0, 40))}`);
+				}
+			}
+			// Recorded last, so it describes the frame that is now current. The
+			// re-resolve above rebuilds the memo, and capturing before it made
+			// every anchored step look rebuilt to the next one's append check —
+			// which put its coverage count back to counting comparisons that
+			// prove nothing, the defect two rounds were spent removing.
+			heldRow = state.chatMemo?.lines[0];
+			heldLines = state.chatMemo?.lines;
+			heldWidth = width;
+			heldAnchor = state.chatAnchor === undefined ? undefined : { record: state.chatAnchor.record, line: state.chatAnchor.line };
 			// The cursor is an index into a set the tail can shorten under it, so
 			// pressing n/N proves nothing unless where it lands is checked. Only
 			// after a jump: between jumps the set is allowed to hold records the
@@ -252,7 +391,7 @@ function run(seed: number, steps: number): void {
 					const resident = new Set(state.tail.records as object[]);
 					const stale = state.searchMatches.filter(m => !resident.has(m)).length;
 					violation(step, action, "after a jump the match under the cursor is resident",
-						`cursor=${state.searchCursor}/${state.searchMatches.length} stale=${stale} records=${state.tail.records.length} scroll=${state.chatScroll} follow=${state.follow} historyLoaded=${state.tail.historyLoaded}`);
+						`cursor=${state.searchCursor}/${state.searchMatches.length} stale=${stale} records=${state.tail.records.length} scroll=${state.lastScroll} follow=${state.follow} historyLoaded=${state.tail.historyLoaded}`);
 				}
 			}
 			// pi throws on any rendered row wider than the terminal.
