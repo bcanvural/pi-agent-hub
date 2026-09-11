@@ -1276,6 +1276,26 @@ await scenario("g holds the start of the conversation while the child writes", a
 // delta against the frame the reader saw, so two presses before one frame have
 // to land where two presses land.
 await scenario("a scrolled-back reader keeps their place, and only the tail follows", async root => {
+	// Where two presses land when each gets its own frame — the reference a
+	// held key has to match. Built first, in its own pane over the same
+	// fixture, because the claim is that the two are the same place and
+	// "somewhere inside the conversation" is not a claim at all: a gauntlet
+	// round dropped the second press's motion entirely and this scenario
+	// passed. It still does against an upward-only version of that mutation,
+	// which no other scenario reaches.
+	const stepwise = anchoredHub(root, "stepwise", 60);
+	let oneAtATime: number | undefined;
+	try {
+		stepwise.hub.render(120);
+		stepwise.hub.handleInput("u");
+		stepwise.hub.render(120);
+		stepwise.hub.handleInput("u");
+		stepwise.hub.render(120);
+		oneAtATime = topId(stepwise.hub);
+	} finally {
+		stepwise.hub.dispose();
+	}
+
 	const { hub, file } = anchoredHub(root, "place", 60);
 	try {
 		hub.render(120);
@@ -1285,6 +1305,7 @@ await scenario("a scrolled-back reader keeps their place, and only the tail foll
 		const reached = newerCount(hub)!;
 		assert(reached > 0, "two half-page motions leave the tail");
 		assert(twoAtOnce !== undefined && twoAtOnce > 0, "and land inside the conversation");
+		assert.equal(twoAtOnce, oneAtATime, "two presses before one frame land where two presses land");
 
 		appendRecords(file, 60, 5);
 		await sleep(TAIL_POLL_MS + 150);

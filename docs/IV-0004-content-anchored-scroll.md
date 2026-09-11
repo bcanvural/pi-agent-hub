@@ -530,10 +530,14 @@ paused (history held). Neither is a fixed number wearing a live label.
 ## Non-goals
 
 - A second window builder or a top-down walk. One builder, newest-first.
-- Changing what a resize does. It still returns to the tail; a rewrap changes
-  every group's height and resolving an anchor per column of a drag is the
-  cost IV-0003 declined. Holding the record across a resize is a plausible
-  later refinement; it is not this.
+- Changing what a **width** change does. It still returns to the tail; a
+  rewrap changes every group's height and resolving an anchor per column of a
+  drag is the cost IV-0003 declined. Holding the record across a rewrap is a
+  plausible later refinement; it is not this. A change of **rows** is not a
+  rewrap and is not covered by that: the place is kept and the taller pane is
+  filled from it, which scenario 42 pins. The first version of this bullet
+  said "resize" without the distinction, which a gauntlet reviewer caught
+  against the code (`renderChat` compares widths only).
 - Parking the forward cursor whenever the reader is anchored. The pages case
   parks because a bounded resident set has no end to drop from; the anchored
   case has one, and the count ticking up is the point.
@@ -1056,6 +1060,22 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
     60 × 500, and a per-frame `groupLines` count showing no cost regression
     against the parent commit (following 8/8, two half-pages up 15/15, `g`
     400/400, `g` with appends 400/400).
+- **Gauntlet round 2** — the same stock reviewer at the middle tier
+  (`gemini-ws/vertex_ai/gemini-3.8-flash` at high thinking, for `AGENTS.md`'s
+  `gemini-3.7-flash`). No defect in the code, and the sixth assertion that
+  could not fail.
+  - **Scenario 31 claimed two presses before one frame land where two presses
+    land, and asserted only that the result was "inside the conversation".**
+    Dropping the second press's motion left it passing. It now builds the
+    reference in its own pane — two presses with a frame between each — and
+    asserts the two are the same row. Three accumulation mutations fail it.
+    Worth recording precisely: the reviewer reported the suite as blind to
+    this, and it is not — scenario 43 catches the plain form through the tail
+    landing. The finding survives because an *upward-only* version of the same
+    mutation passes 47 scenarios and 30 × 250 fuzz steps, which is the version
+    scenario 31 is the only possible home for.
+  - Docs: the resize non-goal above, and a contradiction the previous commit
+    had introduced between this document's header and its closing line.
 - Adversarial round three: the same reviewer, against the round-two commit,
   asked only what it could break in the round-two changes. One finding, in
   those changes: the keypress-time tail landing and the `x` re-base assumed a
@@ -1066,5 +1086,6 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
   confirmed the raw-versus-builder disagreement in the search landing's tail
   decision predates the relative landing (recorded above, not fixed), and
   found the `frameStale` sites and the `render` release otherwise sound.
-- The pi-subagents gauntlet with escalating third-party models has not been
-  run. The review plan above stands.
+- The gauntlet is in progress against the escalating tiers the installed
+  catalogue provides; rounds are recorded above as they close. The review plan
+  above stands for what is left of it.
