@@ -499,9 +499,9 @@ paused (history held). Neither is a fixed number wearing a live label.
   keypress-time tail landing and `reachesTail()` decides it off `frameStale`,
   which `invalidate()` sets (the timer's consuming poll and `x` both go
   through it now) and a built frame clears; `render` releases on every frame
-  that ends following; the memo key also carries `skippedEntries` and
-  `historyCapped`, the marker row's other inputs, which `poll()` can change
-  while appending nothing.
+  that ends following; the memo key also carries `skippedEntries`, the marker
+  row's other input, which a poll that gives up on a forward line changes while
+  appending nothing — so it returns false and clears no memo.
 - `src/session-view.ts` — new `ChatAnchor`; `ChatRenderOptions` gains
   `anchor?` and `anchorOffset?`; `ChatWindow` gains `anchor` and `scroll`;
   `SessionTail` gains `attachments`. `buildChatWindow`'s walk reaches the
@@ -1073,9 +1073,42 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
     this, and it is not — scenario 43 catches the plain form through the tail
     landing. The finding survives because an *upward-only* version of the same
     mutation passes 47 scenarios and 30 × 250 fuzz steps, which is the version
-    scenario 31 is the only possible home for.
+    scenario 31 is the only possible home for. Put to the reviewer, it agreed:
+    it had run its standalone probe and inferred the suite's result rather than
+    running it. Its report listed the suite command without its output, which
+    is what gave it away — the same shape as IV-0003's "pi handles it", a claim
+    measured on one path and generalised to the rest.
+  - Its closest near-miss, asked for directly: whether the trailing-blank pop
+    could drop `all.length` below the viewport while the marker is present and
+    make `line = −1` jitter by a row between frames. It probed the sweep and
+    discarded it, which agrees with round 1's 75,360-build result and with
+    the re-resolve invariant now in the fuzz.
   - Docs: the resize non-goal above, and a contradiction the previous commit
     had introduced between this document's header and its closing line.
+- **Gauntlet round 3** — the stock reviewer at the top tier
+  (`openai-ws/gpt-5.6-sol` at high thinking), briefed to spend its budget
+  mutating every decision this document calls load-bearing and to report each
+  mutation that survives both harnesses. No defect in the code; two unpinned
+  claims, both in memo-key terms added here on an earlier reviewer's
+  *hypothesis* rather than on a reproduction, which is the lesson.
+  - **`skippedEntries` was load-bearing and pinned by nothing.** A poll that
+    gives up on a forward line bumps the count and appends nothing, so it
+    returns false and clears no memo, and the pane goes on claiming the
+    conversation is whole — invariant 6, through the one door the key had left
+    open. Scenario 48; it fails with the term removed. My first attempt to
+    reproduce it failed because the fixture was too long to draw a marker at
+    all, which is worth recording: the marker needs the window to reach the
+    oldest record.
+  - **`historyCapped` was pinned by nothing and is now gone.** It is
+    `truncatedHead` — already in the key — and a history budget that only
+    grows inside `loadOlderPage`, whose two callers clear the memo, and only
+    zeroes where the attachment changes or the memo is written afterwards. The
+    reviewer could not make it differ; nor could a fuzz invariant comparing the
+    marker's next-move clause against the tail's state over 120 × 400 steps
+    with the term removed. A key term nothing can make differ cannot be
+    justified, so it goes rather than gaining a fixture it does not deserve.
+  - Docs: this document claimed both terms could change through a non-appending
+    poll. Only `skippedEntries` can.
 - Adversarial round three: the same reviewer, against the round-two commit,
   asked only what it could break in the round-two changes. One finding, in
   those changes: the keypress-time tail landing and the `x` re-base assumed a

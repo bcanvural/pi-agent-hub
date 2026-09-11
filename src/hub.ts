@@ -74,10 +74,16 @@ interface ChatMemo {
 	attachments: number;
 	recordCount: number;
 	truncatedHead: boolean;
-	/** The other two inputs of the marker row. `poll()` can bump the skipped
-	 * count while appending nothing, which returns false and clears no memo. */
+	/** The marker row's other input. A poll that gives up on a forward line
+	 * bumps this and appends nothing, so it returns false and clears no memo;
+	 * without it here the pane goes on claiming the conversation is whole.
+	 * `historyCapped`, the marker's last input, is deliberately absent: it is
+	 * `truncatedHead` (already here) and a history budget that only grows
+	 * inside `loadOlderPage`, whose two callers clear the memo, and only zeroes
+	 * where the attachment changes or the memo is written afterwards. A key
+	 * term nothing can make differ is a term that cannot be justified, and a
+	 * gauntlet round could not make it differ either. */
 	skippedEntries: number;
-	historyCapped: boolean;
 	width: number;
 	height: number;
 	expandedTools: boolean;
@@ -2596,8 +2602,7 @@ export class AgentHubComponent {
 				this.chatMemo.attachments === this.tail.attachments &&
 				this.chatMemo.recordCount === this.tail.records.length &&
 				this.chatMemo.truncatedHead === this.tail.truncatedHead &&
-				this.chatMemo.skippedEntries === this.tail.skippedEntries &&
-				this.chatMemo.historyCapped === this.tail.historyCapped;
+				this.chatMemo.skippedEntries === this.tail.skippedEntries;
 			if (!memoValid) {
 				const built = buildChatWindow(this.tail, width, {
 					...this.chatOptions(),
@@ -2641,7 +2646,6 @@ export class AgentHubComponent {
 					recordCount: this.tail.records.length,
 					truncatedHead: this.tail.truncatedHead,
 					skippedEntries: this.tail.skippedEntries,
-					historyCapped: this.tail.historyCapped,
 					width,
 					height: viewHeight,
 					expandedTools: this.expandedTools,

@@ -1963,5 +1963,44 @@ await scenario("a key inside the debounce after a search landing moves from the 
 	}
 });
 
+// 48 ── Gauntlet round 3. A poll that gives up on a forward line bumps the
+// count of entries it could not read and appends nothing, so it returns false
+// and the pane never clears its memo. The marker row is built from that count,
+// so the frame goes on saying the conversation is whole while the tail knows
+// it is not — AGENTS.md invariant 6, through the one door the memo key had
+// left open. The key carries `skippedEntries` for this; nothing pinned it, and
+// removing it left all 47 scenarios and the fuzz clean.
+await scenario("an entry the pane gave up on reaches the marker without a keypress", root => {
+	const file = path.join(root, "gave-up.jsonl");
+	// Short enough that the window reaches the oldest record while following,
+	// which is the only state that draws a marker at all.
+	writeSession(file, 4);
+	const hub = hubFor(file, root, "gave-up", "running");
+	const state = hub as unknown as { tail: { poll(): boolean; skippedEntries: number }; chatMemo?: { atOldest: boolean } };
+	try {
+		hub.render(120);
+		assert.equal(state.chatMemo?.atOldest, true, "the frame shows the whole conversation");
+		assert(!hub.render(120).join("\n").includes("could not be read"), "and claims nothing was lost");
+
+		// A line longer than the window the pane opens on, arriving without the
+		// newline that would end it: the reader gives up on it and counts it.
+		// Every one of these polls appends no record, so none of them clears
+		// the memo — which is the whole point.
+		let cleared = 0;
+		for (let megabyte = 0; megabyte < 5; megabyte++) {
+			fs.appendFileSync(file, "x".repeat(1024 * 1024));
+			if (state.tail.poll()) {
+				hub.invalidate();
+				cleared++;
+			}
+		}
+		assert.equal(state.tail.skippedEntries, 1, "the reader gave up on exactly one entry");
+		assert.equal(cleared, 0, "and no poll along the way cleared the pane's memo");
+		assert(hub.render(120).join("\n").includes("1 entry could not be read"), "the very next frame says so anyway");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
