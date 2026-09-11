@@ -756,6 +756,8 @@ exactly equivalent options object, and caught nothing the re-resolve did not)
 and `memo.scroll === lastScroll` (set in the same block; never fired in
 60 × 500).
 
+Measured on the final source, after every round:
+
 | | default (60 × 250) | deep (200 × 500) |
 |---|---|---|
 | result | clean | clean |
