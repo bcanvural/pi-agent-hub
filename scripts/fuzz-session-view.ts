@@ -127,12 +127,15 @@ function run(seed: number, steps: number): void {
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
-		chatMemo?: { lines: string[] };
+		chatMemo?: { lines: string[]; atOldest: boolean };
 		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
 	/** What the last frame put at the top of the pane, and the place it was
 	 * holding when it did. An append must move neither. */
 	let heldRow: string | undefined;
+	let heldLines: string[] | undefined;
+	let heldAtOldest: boolean | undefined;
+	let heldWidth = 0;
 	let heldAnchor: { record: object; line: number } | undefined;
 	const recent: string[] = [];
 	const violation = (step: number, action: string, invariant: string, detail: string): void => {
@@ -205,13 +208,25 @@ function run(seed: number, steps: number): void {
 				} else if (roll < 0.94) {
 					width = WIDTHS[Math.floor(random() * WIDTHS.length)]!;
 					action = `resize ${width}`;
-				} else if (roll < 0.97) {
+				} else if (roll < 0.965) {
 					action = "rewrite in place";
 					unfinished = undefined;
 					const fresh = [JSON.stringify({ type: "session-info", id: "rewritten" })];
 					const base = next + 10_000;
 					for (let index = 0; index < 300; index++) fresh.push(message(base + index));
 					next = base + 300;
+					fs.writeFileSync(file, `${fresh.join("\n")}\n`);
+				} else if (roll < 0.97) {
+					// Past the attach window, so a `g` or a page load on the new
+					// file holds pages — the shape in which a rewrite detected
+					// inside `loadOlderPage` once left the pane following with
+					// the cursor parked. Rare, because it writes 4 MiB.
+					action = "rewrite in place, large";
+					unfinished = undefined;
+					const fresh = [JSON.stringify({ type: "session-info", id: "rewritten-large" })];
+					const base = next + 10_000;
+					for (let index = 0; index < 1100; index++) fresh.push(message(base + index, "r".repeat(4000)));
+					next = base + 1100;
 					fs.writeFileSync(file, `${fresh.join("\n")}\n`);
 				} else {
 					action = "vanish and recreate";
@@ -266,22 +281,36 @@ function run(seed: number, steps: number): void {
 			// — a trim that ate the anchored record legitimately moves them to
 			// the oldest one left, and a resize legitimately returns them to
 			// the tail.
-			// The row compared is the conversation window's own first line, read
-			// off the memo the frame was drawn from. `frame` is the whole panel —
-			// border, stats strip, list and chat side by side — and its third
-			// row is the stats strip, which an append never changes: the first
-			// version of this check compared that, passed 906 times, and
-			// proved nothing. A check that cannot fail is not coverage.
+			// Two versions of this check proved nothing. The first compared the
+			// panel's third row, which is the stats strip. The second compared
+			// the window's first line only when the anchor was unchanged — so a
+			// builder that drifted AND reported the drifted place was never
+			// looked at (an injected one-row drift passed 20 × 250 clean) — and
+			// counted a memo compared with itself as coverage, because a write
+			// the tail has not consumed rebuilds nothing.
+			//
+			// So: after an append-only step, if the record the reader held is
+			// still resident and the frame's geometry did not flip (`atOldest`
+			// turning on adds the marker row and drops trailing blanks, which is
+			// a legitimate one-row shift), the PLACE must be the same — record
+			// and line — and then the row under it. Coverage counts only frames
+			// that were actually rebuilt.
 			const appendOnly = action.startsWith("child wrote") || action === "half a line flushed" || action === "poll";
 			const anchor = state.chatAnchor;
 			const topRow = state.chatMemo?.lines[0];
-			if (appendOnly && heldAnchor !== undefined && anchor !== undefined
-				&& anchor.record === heldAnchor.record && anchor.line === heldAnchor.line) {
-				if (topRow !== heldRow) {
+			const rebuilt = state.chatMemo !== undefined && state.chatMemo.lines !== heldLines;
+			const heldResident = heldAnchor !== undefined && state.tail !== undefined && state.tail.records.includes(heldAnchor.record as never);
+			if (appendOnly && heldResident && width === heldWidth && state.chatMemo?.atOldest === heldAtOldest) {
+				if (anchor === undefined || anchor.record !== heldAnchor!.record || anchor.line !== heldAnchor!.line) {
+					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `the place changed: line ${heldAnchor!.line} → ${anchor === undefined ? "following" : `line ${anchor.line}${anchor.record === heldAnchor!.record ? "" : " of another record"}`}`);
+				} else if (topRow !== heldRow) {
 					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `top row moved: ${JSON.stringify((heldRow ?? "").slice(0, 40))} → ${JSON.stringify((topRow ?? "").slice(0, 40))}`);
-				} else if ((topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
+				} else if (rebuilt && (topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
 			}
 			heldRow = topRow;
+			heldLines = state.chatMemo?.lines;
+			heldAtOldest = state.chatMemo?.atOldest;
+			heldWidth = width;
 			heldAnchor = anchor === undefined ? undefined : { record: anchor.record, line: anchor.line };
 			// The parking rule. Following while pages are held means the forward
 			// cursor is stopped and the pane believes it is live: the frozen

@@ -1538,9 +1538,12 @@ await scenario("a motion while the file is gone leaves the reader where they wer
 		const frame = hub.render(120).join("\n");
 		assert.equal(place(hub).follow, false, "a frame that could not answer the motion does not resume following");
 		assert.notEqual(place(hub).chatAnchor, undefined, "the place is kept for when the file is back");
-		assert.equal(newerCount(hub), held, "and what the indicator counts is still that place");
+		assert.equal(place(hub).lastScroll, held, "and the count of what was below it is kept with it");
 		assert.equal(place(hub).follow, place(hub).lastScroll === 0, "following and having nothing below agree");
 		assert(frame.includes("no longer on disk"), "over the same honest message");
+		// The indicator is a claim about the frame's lines, and this frame has
+		// none: "22 newer lines" under "no longer on disk" counts below nothing.
+		assert.equal(newerCount(hub), undefined, "with no count printed under a body that is not the conversation");
 	} finally {
 		hub.dispose();
 	}
@@ -1603,6 +1606,114 @@ await scenario("a reattach landing on the same shape does not wear the old frame
 		assert.equal(state.tail.records.length, 400, "to the same count");
 		assert(state.tail.truncatedHead, "with the same truncated head");
 		assert(frame.includes("MESSAGE-799"), "and the frame is of the reattached tail, not the parked one");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// ── Adversarial round 1 (a second model, cold, against 48d8c45) ─────────────
+
+// 40 ── F1. The file is replaced under an anchored reader and, before the timer
+// notices, they press `g`. `loadOlderPage` detects the rewrite, reattaches, and
+// goes on paging the NEW file, so the frame arrives holding pages under an
+// anchor from the old one. The attachment check gave the place up — and with
+// it the request, so the tail branch saw nothing to release: following, cursor
+// parked, the child's next line never shown. Two rules now: an absolute motion
+// is answered on the file that is there, and a frame at the tail always
+// releases.
+await scenario("a rewrite detected while paging cannot leave the pane following with pages held", root => {
+	const file = path.join(root, "replaced.jsonl");
+	writeSession(file, 1300, "p".repeat(4000));
+	const hub = hubFor(file, root, "replaced", "running");
+	const state = hub as unknown as { follow: boolean; tail: { historyLoaded: boolean; attachments: number; poll(): boolean } };
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.handleInput("u");
+		hub.render(120);
+		assert.equal(state.follow, false, "the reader holds a place in the first file");
+		const attachment = state.tail.attachments;
+
+		fs.rmSync(file);
+		fs.writeFileSync(file, `${[JSON.stringify({ type: "session-info", id: "replaced-2" }), ...Array.from({ length: 1400 }, (_, index) => message(index, "q".repeat(4000)))].join("\n")}\n`);
+		hub.handleInput("g");
+		hub.render(120);
+		assert.equal(state.tail.attachments, attachment + 1, "g's paging detected the replacement and reattached");
+		assert(!(state.follow && state.tail.historyLoaded), "following never holds pages");
+		assert.equal(topId(hub), 0, "and g is answered on the file that is there: its start");
+
+		hub.handleInput("G");
+		hub.render(120);
+		fs.appendFileSync(file, `${message(99999)}\n`);
+		if (state.tail.poll()) hub.invalidate();
+		assert(hub.render(120).join("\n").includes("MESSAGE-99999"), "the child's next line arrives");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 41 ── F2. A poll lands between the frame the reader saw and their keypress —
+// pi debounces a frame by up to 16 ms, so a held key hits this on many ticks.
+// A motion measured as `lastScroll + delta` was measured against a bottom the
+// poll had already moved: "up one" landed five records DOWN. A motion from the
+// place the reader holds cannot be moved by what arrived below it.
+await scenario("a poll between the frame and the key does not turn up into down", root => {
+	const { hub, file } = anchoredHub(root, "between", 60);
+	const state = hub as unknown as { tail: { poll(): boolean } };
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.handleInput("u");
+		hub.render(120);
+		const before = topId(hub)!;
+
+		appendRecords(file, 60, 5);
+		if (state.tail.poll()) hub.invalidate();   // the timer's consuming half, and no frame yet
+		hub.handleInput("K");
+		const after = topId(hub)!;
+		assert(after <= before, `K moves up or holds, never down (top ${before} → ${after})`);
+		assert(before - after <= 1, `and by at most one record for one row (top ${before} → ${after})`);
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 42 ── F3. The anchored walk stopped on the anchor's record. When the groups
+// below it shrank (`x` collapsing them) or the pane grew, it drew what it had
+// walked — twelve rows of twenty-two, the rest blank — and claimed to follow a
+// conversation that could have filled the pane. The walk now fills the window.
+await scenario("a frame is never blank below a conversation that could fill it", root => {
+	const file = path.join(root, "fill.jsonl");
+	writeToolSession(file, 60, 8);
+	const tui = { terminal: { rows: 40 }, requestRender: () => {} };
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const events = { on: () => () => {}, emit: () => {} };
+	const runDir = path.join(asyncRunsRoot(), "fill");
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ runId: "fill-run", state: "running", cwd: root, startedAt: Date.now(), steps: [{ agent: "fill", status: "running", sessionFile: file }] }));
+	const hub = new AgentHubComponent(tui as never, theme as never, events as never, () => {}, root);
+	const memo = (): { lines: string[]; height: number } => (hub as unknown as { chatMemo: { lines: string[]; height: number } }).chatMemo;
+	try {
+		hub.handleInput("f");
+		hub.render(120);
+		hub.handleInput("x");
+		hub.render(120);
+		for (const key of ["K", "K", "K"]) hub.handleInput(key);
+		hub.render(120);
+		assert(place(hub).chatAnchor !== undefined, "the reader holds a place a few rows up, in expanded groups");
+
+		hub.handleInput("x");
+		const collapsed = hub.render(120).join("\n");
+		assert.equal(memo().lines.length, memo().height, "collapsing fills the pane");
+		assert(collapsed.includes("MESSAGE-59") && collapsed.includes("MESSAGE-58"), "with the tail, including the record the reader was on");
+
+		// The same when the pane grows under a place.
+		hub.handleInput("K");
+		hub.handleInput("K");
+		hub.render(120);
+		tui.terminal.rows = 60;
+		hub.render(120);
+		assert.equal(memo().lines.length, memo().height, "a taller pane is filled too");
 	} finally {
 		hub.dispose();
 	}

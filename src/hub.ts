@@ -74,6 +74,10 @@ interface ChatMemo {
 	attachments: number;
 	recordCount: number;
 	truncatedHead: boolean;
+	/** The other two inputs of the marker row. `poll()` can bump the skipped
+	 * count while appending nothing, which returns false and clears no memo. */
+	skippedEntries: number;
+	historyCapped: boolean;
 	width: number;
 	height: number;
 	expandedTools: boolean;
@@ -87,6 +91,21 @@ interface ChatMemo {
 	lines: string[];
 	linesKnown: number;
 	atOldest: boolean;
+}
+
+/** A motion waiting for the frame that turns it into a place.
+ *
+ * Relative — `from` set — when the reader holds a place: `lines` rows up from
+ * that row (negative: down). Measured from the place and not from the number
+ * the last frame produced, because the child can move the bottom between that
+ * frame and the keypress: a poll that landed in pi's ≤16 ms render debounce
+ * made "up one line" a jump DOWN by the five records it had consumed.
+ * Absolute — `from` unset — for what is about the file rather than the frame:
+ * `g`'s "all the way", a search landing, and a reader who is following, whose
+ * base is the tail and cannot go stale. */
+interface ScrollRequest {
+	from?: ChatAnchor;
+	lines: number;
 }
 
 interface Notice {
@@ -293,7 +312,7 @@ export class AgentHubComponent {
 	 * rather than following with the indicator still counting the place they
 	 * had. Measured: `u` while the file was missing produced a pane that said
 	 * `↓ 22 newer lines` under "no longer on disk" and claimed to be following. */
-	private scrollRequest: number | undefined;
+	private scrollRequest: ScrollRequest | undefined;
 	/** The scroll the last frame resolved. Not the position — the anchor is —
 	 * but a motion is a delta against the frame the reader was looking at, and
 	 * the indicator counts what that frame had below it. */
@@ -1526,15 +1545,16 @@ export class AgentHubComponent {
 		// MAX_RECORDS, and the alternative is a scroll position that lies.
 		const offset = bottomOffsetOfRecord(this.tail, recordIndex, this.lastChatWidth || 80, this.chatOptions());
 		if (offset === undefined) return;
-		// The match's own group at the foot of the pane, as before — the frame
-		// this asks for is what turns that quantity into the anchor that holds
-		// it there while the child keeps writing.
+		// The match's own group starting on the pane's top row, as before —
+		// `offset` reaches through that group, so `offset − viewHeight` puts
+		// its first row at the top. The frame this asks for turns that quantity
+		// into the anchor that holds it there while the child keeps writing.
 		const target = Math.max(0, offset - this.lastChatHeight);
 		// Landing on the tail is landing on the tail, however the reader got
 		// there: the pages go back, or following would be following a parked
 		// cursor.
 		if (target > 0) {
-			this.scrollRequest = target;
+			this.scrollRequest = { lines: target };
 		} else {
 			const fromNewest = this.searchMatches.length - 1 - this.searchCursor;
 			this.resetChatPosition();
@@ -1629,7 +1649,7 @@ export class AgentHubComponent {
 			// lands on the marker row above the oldest record, and the anchor
 			// it reports back is what keeps the start of the conversation at
 			// the top of the pane while the child writes underneath it.
-			this.scrollRequest = Number.MAX_SAFE_INTEGER;
+			this.scrollRequest = { lines: Number.MAX_SAFE_INTEGER };
 			this.chatMemo = undefined;
 			this.tui.requestRender();
 			return;
@@ -1654,6 +1674,10 @@ export class AgentHubComponent {
 			// marker row stays the marker row.
 			if (this.chatAnchor !== undefined && this.chatAnchor.line > 0) {
 				this.chatAnchor = { record: this.chatAnchor.record, line: 0 };
+			}
+			// A motion in flight from that place moves from the snapped row.
+			if (this.scrollRequest?.from !== undefined && this.chatAnchor !== undefined) {
+				this.scrollRequest = { from: this.chatAnchor, lines: this.scrollRequest.lines };
 			}
 			this.expandedTools = !this.expandedTools;
 			this.chatMemo = undefined;
@@ -1867,27 +1891,46 @@ export class AgentHubComponent {
 		if (delta > 0 && this.atLoadedTop()) {
 			if (this.tail?.loadOlderPage()) this.chatMemo = undefined;
 		}
-		// A motion is a delta against the frame the reader was looking at, so it
-		// counts from what that frame resolved rather than from the anchor,
-		// which is a place and not a distance. Two motions before a frame
-		// accumulate on each other, which is what a held key does.
-		const next = Math.max(0, (this.scrollRequest ?? this.lastScroll) + delta);
-		if (next === 0) {
-			// Reaching the tail is what hands the pages back. History is a
-			// scroll-time transient: held past the moment the reader stops
-			// needing it, it becomes a cache, which needs eviction, which is
-			// how a live conversation silently stops.
-			// On the transition only: the resync above already covers a stale
-			// cursor, and a reader holding `d` at the bottom should not re-stat
-			// per repeat.
-			if (!this.follow) {
-				this.resetChatPosition();
-				this.returnToTail();
-			}
+		const pending = this.scrollRequest;
+		if (pending !== undefined) {
+			// Two presses before one frame accumulate on each other, which is
+			// what a held key does. An absolute one that accumulates to the tail
+			// is at the tail.
+			const lines = pending.lines + delta;
+			if (pending.from === undefined && lines <= 0) return this.landOnTail();
+			this.scrollRequest = { ...pending, lines };
+		} else if (this.chatAnchor !== undefined) {
+			// From the place, not from `lastScroll`: that number is the last
+			// frame's, and a poll may have moved the bottom since. When the frame
+			// IS current — the memo is still valid — a downward motion that reaches
+			// the tail is known here, and lands there now rather than a frame
+			// later, so the read that makes the tail the tail happens on the
+			// keypress (G's rule). With the frame stale, the builder decides, and
+			// its tail branch releases; a stale frame while anchored means a poll
+			// just consumed, which means no pages were held to release.
+			if (delta < 0 && this.chatMemo !== undefined && this.lastScroll + delta <= 0) return this.landOnTail();
+			this.scrollRequest = { from: this.chatAnchor, lines: delta };
 		} else {
-			this.scrollRequest = next;
-			this.chatMemo = undefined;
+			// Following: the base is the tail, which cannot be stale. Down from
+			// the tail is nothing, and a reader holding `d` at the bottom should
+			// not re-stat per repeat.
+			if (delta <= 0) {
+				this.tui.requestRender();
+				return;
+			}
+			this.scrollRequest = { lines: delta };
 		}
+		this.chatMemo = undefined;
+		this.tui.requestRender();
+	}
+
+	/** Reaching the tail is what hands the pages back. History is a
+	 * scroll-time transient: held past the moment the reader stops needing
+	 * it, it becomes a cache, which needs eviction, which is how a live
+	 * conversation silently stops. */
+	private landOnTail(): void {
+		this.resetChatPosition();
+		this.returnToTail();
 		this.tui.requestRender();
 	}
 
@@ -2466,6 +2509,7 @@ export class AgentHubComponent {
 		const viewHeight = Math.max(1, paneHeight - reserved);
 		this.lastChatHeight = viewHeight;
 		const body: string[] = [];
+		let drewConversation = false;
 
 		// An anchor taken under a different attachment names records that are no
 		// longer on screen: a release, or a rewrite the tail detected, replaced
@@ -2473,7 +2517,21 @@ export class AgentHubComponent {
 		// not the one being drawn. A front trim also drops record objects and
 		// does NOT change this — that reader still has their conversation, and
 		// the builder lands them on the oldest record of it that is left.
-		if (this.chatAnchor !== undefined && this.tail !== undefined && this.tail.attachments !== this.chatAnchorAttachment) this.resetChatPosition();
+		if (this.chatAnchor !== undefined && this.tail !== undefined && this.tail.attachments !== this.chatAnchorAttachment) {
+			const pending = this.scrollRequest;
+			this.resetChatPosition();
+			// A motion about the file — `g`, a search landing — is answered on
+			// the file that is there now. A motion from a place is measured
+			// against a place that no longer exists, and goes — with any pages
+			// it loaded on the way. Both `g`'s loop and a page load at the top
+			// reattach inside `loadOlderPage` when the file has been replaced,
+			// then go on paging the NEW file, so this frame can arrive holding
+			// pages under an anchor from the old one; dropping the anchor and
+			// keeping the pages was a pane that followed with the forward
+			// cursor parked, and the child's next line never arrived.
+			if (pending !== undefined && pending.from === undefined) this.scrollRequest = pending;
+			else this.tail.releaseHistory();
+		}
 		// Read, not consumed: `render` clears it once this frame is composed,
 		// which is the one place every path through the pane passes.
 		const request = this.scrollRequest;
@@ -2484,6 +2542,7 @@ export class AgentHubComponent {
 			body.push(dim("its session file is no longer on disk"));
 			body.push(dim("(retention may have pruned it)"));
 		} else {
+			drewConversation = true;
 			const liveStamp = liveLines.length > 0 ? (this.liveOutput?.stamp ?? "") : "";
 			const memoValid =
 				request === undefined &&
@@ -2495,17 +2554,19 @@ export class AgentHubComponent {
 				this.chatMemo.liveStamp === liveStamp &&
 				this.chatMemo.attachments === this.tail.attachments &&
 				this.chatMemo.recordCount === this.tail.records.length &&
-				this.chatMemo.truncatedHead === this.tail.truncatedHead;
+				this.chatMemo.truncatedHead === this.tail.truncatedHead &&
+				this.chatMemo.skippedEntries === this.tail.skippedEntries &&
+				this.chatMemo.historyCapped === this.tail.historyCapped;
 			if (!memoValid) {
 				const built = buildChatWindow(this.tail, width, {
 					...this.chatOptions(),
 					viewHeight,
-					// A pending motion supersedes the anchor it is moving from.
-					...(request === undefined && this.chatAnchor !== undefined
-						? { anchor: this.chatAnchor }
-						: { scroll: request ?? 0 }),
+					// A pending motion: from its place, or from the tail. No
+					// motion: the place, or the tail.
+					...(request !== undefined
+						? (request.from !== undefined ? { anchor: request.from, anchorOffset: request.lines } : { scroll: request.lines })
+						: this.chatAnchor !== undefined ? { anchor: this.chatAnchor } : { scroll: 0 }),
 				});
-				const wasPositioned = request !== undefined || this.chatAnchor !== undefined;
 				if (built.scroll > 0 && built.anchor !== undefined) {
 					// Hold what the frame drew, not what was asked for. They
 					// differ exactly where the builder had to correct the ask —
@@ -2524,15 +2585,21 @@ export class AgentHubComponent {
 					// the tail here. Holding pages through that parks the
 					// forward cursor while the pane believes it is live, which
 					// is the frozen transcript this whole design exists to
-					// prevent. Free: the reattaching read is the next poll's.
+					// prevent. Unconditional: "following never holds pages" is
+					// the invariant, and a release with none held is a boolean
+					// check. Conditioning it on how the frame got here was the
+					// hole a rewrite-during-`g` fell through. Free otherwise:
+					// the reattaching read is the next poll's.
 					this.chatAnchor = undefined;
-					if (wasPositioned) this.tail.releaseHistory();
+					this.tail.releaseHistory();
 				}
 				this.lastScroll = built.scroll;
 				this.chatMemo = {
 					attachments: this.tail.attachments,
 					recordCount: this.tail.records.length,
 					truncatedHead: this.tail.truncatedHead,
+					skippedEntries: this.tail.skippedEntries,
+					historyCapped: this.tail.historyCapped,
 					width,
 					height: viewHeight,
 					expandedTools: this.expandedTools,
@@ -2556,13 +2623,16 @@ export class AgentHubComponent {
 		const filled = [...body];
 		while (filled.length < viewHeight) filled.push("");
 		const view = filled.slice(0, viewHeight);
-		if (this.lastScroll > 0) {
+		if (drewConversation && this.lastScroll > 0) {
 			// What the frame had below it, counted by the frame — so it ticks up
 			// as the child writes, which is the one thing that should move under
 			// a reader who has stopped. While pages are held the forward cursor
 			// is parked, so it stops counting instead, and a number that means
 			// two different things depending on hidden state is the kind of
-			// label this pane does not print: it says which one it is.
+			// label this pane does not print: it says which one it is. Not
+			// under a body that is not the conversation — "22 newer lines"
+			// below "no longer on disk" counts lines of a frame that does not
+			// exist; the place is kept, the claim about it is not made.
 			const parked = this.tail?.historyLoaded === true ? " · tail paused" : "";
 			view.push(truncateToWidth(dim(`↓ ${this.lastScroll} newer lines${parked} · G to follow`), width));
 		}

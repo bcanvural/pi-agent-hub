@@ -639,6 +639,12 @@ export interface ChatRenderOptions {
 	/** Where the reader's place is. Takes precedence over `scroll`: the
 	 * quantity was only ever a way to arrive somewhere. */
 	anchor?: ChatAnchor;
+	/** Rows to move the anchor's row toward the top (negative: toward the
+	 * bottom) before it becomes the window's first row. A motion measured
+	 * from the place the reader holds rather than from the newest line — so a
+	 * poll that landed between the frame they saw and their keypress cannot
+	 * turn "up one" into a jump down by whatever the child wrote meanwhile. */
+	anchorOffset?: number;
 }
 
 /** Where one record's lines sit within the returned window. */
@@ -1205,25 +1211,36 @@ function groupLines(record: SessionRecord, resultsByCallId: ResultsById, width: 
 export function buildChatWindow(tail: SessionTail, width: number, options: ChatRenderOptions): ChatWindow {
 	const resultsByCallId = collectResults(tail.records);
 
-	// Where the walk has to reach. An anchor names a record, so it stops on
-	// that record and renders nothing older; a scroll names a quantity of
-	// lines, so it stops once it has them. Either way nothing above the
-	// viewport is rendered, which is what keeps the cost the viewport's.
+	// Where the walk has to reach. A scroll names a quantity of lines, so it
+	// stops once it has them. An anchor names a record, so it reaches that
+	// record — and then keeps going until the window can be filled and the
+	// rows a motion wants above the place exist. Stopping on the record alone
+	// was the first version: when the groups below the anchor shrank (`x`
+	// collapsing them) or the pane grew, it drew what it had walked and
+	// nothing more — twelve rows of twenty-two, the rest blank, and the pane
+	// claiming to follow a conversation that could have filled it. Either way
+	// nothing above the viewport's top row is rendered but what a motion asked
+	// for, which is what keeps the cost the viewport's.
 	//
 	// An anchor whose record is no longer resident finds nothing to stop on
 	// and walks everything — which is the landing the trim case wants anyway.
 	const anchored = options.anchor !== undefined;
 	const anchorIndex = options.anchor ? (tail.records as object[]).indexOf(options.anchor.record) : -1;
+	const rowsAbove = anchored ? Math.max(0, options.anchorOffset ?? 0) : 0;
 	const wanted = Math.max(1, options.viewHeight + Math.max(0, options.scroll));
 	const walked: Array<{ record: SessionRecord; lines: string[] }> = [];
 	let linesKnown = 0;
+	let linesAboveAnchor = 0;
 	let index = tail.records.length - 1;
 	for (; index >= 0; index--) {
 		const record = tail.records[index]!;
 		const lines = groupLines(record, resultsByCallId, width, options);
 		walked.push({ record, lines });
 		linesKnown += lines.length;
-		if (anchored ? index <= anchorIndex : linesKnown >= wanted) break;
+		if (anchored) {
+			if (index < anchorIndex) linesAboveAnchor += lines.length;
+			if (index <= anchorIndex && linesKnown >= options.viewHeight && linesAboveAnchor >= rowsAbove) break;
+		} else if (linesKnown >= wanted) break;
 	}
 	// `index` is the oldest record the walk rendered, or below zero when it ran
 	// out of records before it was satisfied.
@@ -1283,9 +1300,10 @@ export function buildChatWindow(tail: SessionTail, width: number, options: ChatR
 			top = 0;
 		} else {
 			// A group that grew keeps the reader's row where it was; one that
-			// shrank under them keeps them inside it rather than above it.
+			// shrank under them keeps them inside it rather than above it. A
+			// motion then moves from that row, in rows, in these coordinates.
 			const height = span.end - span.start;
-			top = span.start + Math.min(Math.max(options.anchor.line, -1), Math.max(0, height - 1));
+			top = span.start + Math.min(Math.max(options.anchor.line, -1), Math.max(0, height - 1)) - (options.anchorOffset ?? 0);
 		}
 	} else {
 		top = maxTop - Math.min(Math.max(0, options.scroll), maxTop);

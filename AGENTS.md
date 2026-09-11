@@ -87,7 +87,7 @@ history.
    record, never a line count**: a distance from the newest line is measured
    against a bottom the child moves, so every append walked a stopped reader
    one row further down their own conversation — `g` put the first record at
-   the top and three appends left it at the fifteenth. The builder resolves
+   the top and three appends left it at MESSAGE-15. The builder resolves
    that place in the coordinates it draws in and reports back the row it
    actually drew; resolving it anywhere else drifts by the pane's own
    furniture, every frame.

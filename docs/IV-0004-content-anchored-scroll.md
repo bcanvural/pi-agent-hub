@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
 **Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 10 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; one cold read of the diff by a second model found four defects, all fixed with fixtures (see Revision notes); gauntlet: not run  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 13 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed twice: a cold read of the diff (four defects) and an adversarial round by a second model with probes (five defects, three serious), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -170,12 +170,19 @@ Two properties follow, and both are why it belongs here:
   run past the bottom, a group that shrank, an anchor the trim ate — the
   correction is what gets stored, and it settles in one frame.
 
-The walk changes shape to match: it stops on the anchor's record rather than
-after `viewHeight + scroll` lines, which is the same bounded walk with a
-different stopping rule (`atOldest` becomes `index <= 0`, exactly equivalent
-to the old `index < 0` post-decrement for every input). An anchor whose record
-is not resident finds nothing to stop on, walks everything, and lands at
-`top = 0` — which is the trim fallback the design already wanted.
+The walk changes shape to match: it reaches the anchor's record, then keeps
+going until the window can be filled (`linesKnown >= viewHeight`) and the rows
+a motion asked for above the place exist. Stopping on the record alone was the
+first version, and the adversarial round showed what it drew when the groups
+below the anchor shrank or the pane grew: **twelve rows of twenty-two, the rest
+blank, claiming to follow** — after `x` collapsed the tool groups under a
+reader three rows up, or after the terminal grew from 30 to 60 rows. The next
+frame corrected it, but in real pi the next frame comes with the next
+`requestRender`, up to ~5 s away. `atOldest` is `index <= 0`, exactly
+equivalent to the old `index < 0` post-decrement for every input. An anchor
+whose record is not resident finds nothing to stop on, walks everything, and
+lands at `top = 0` — which is the trim fallback the design already wanted.
+Scenario 42.
 
 ### The marker row is a place: `line = −1`
 
@@ -200,20 +207,47 @@ the pane did not draw.
 No second builder, no top-anchored walk. The builder still walks newest-first
 and still accepts a `scroll`, which is what a motion is.
 
-### Motions are deltas against the last frame
+### Motions are measured from the place, not from the last frame
 
 A motion is a quantity — half a pane, a pane, all the way — and only a frame
 knows which record that lands on. So a motion sets `scrollRequest`, the pane's
-one transient, and the frame it asks for turns it into an anchor. Two fields
-carry what a single `chatScroll` used to:
+one transient, and the frame it asks for turns it into an anchor. The request
+has two shapes:
 
-- `scrollRequest`, a motion's target, alive for exactly one frame;
-- `lastScroll`, the scroll the last frame resolved — not the position, but
-  what a delta is measured against and what the indicator counts.
+- **relative** — `{ from: anchor, lines }`: `lines` rows up from the row the
+  reader holds (negative: down). Every motion while anchored.
+- **absolute** — `{ lines }`: lines up from the newest. `g` ("all the way"),
+  a search landing, and any motion while following, whose base is the tail.
 
-`K`/`J`/`u`/`d`/`PgUp`/`PgDn` compute `(scrollRequest ?? lastScroll) + delta`,
-so two presses before one frame accumulate the way a held key does, and a
-delta is always against the frame the reader was looking at.
+`lastScroll` remains: the scroll the last frame resolved, which the indicator
+prints and the tail-landing check below reads.
+
+The first implementation measured every motion as `lastScroll + delta` — a
+delta against the frame the reader was looking at, the document said. **It was
+a delta against a number the child may have moved.** pi debounces a frame by
+up to 16 ms after `requestRender`; a poll that consumes records inside that
+window invalidates the memo and moves the bottom, and a key arriving before the
+frame is measured against the old bottom. Measured: `K` after such a poll moved
+the top row from MESSAGE-45 to MESSAGE-50 — "up one" was down five records. A
+held key at ~30 ms auto-repeat under a streaming child hits that window on a
+large fraction of ticks. Measured from the place, the motion cannot be moved by
+what arrived below it: the builder resolves `from` against the records at
+frame time and moves `lines` rows from there, in its own coordinates, walking
+older records until those rows exist. Scenario 41.
+
+Two presses before one frame accumulate on the pending request, which is what
+a held key does.
+
+**Landing on the tail.** An absolute request that accumulates to zero is at
+the tail and lands there on the keypress — release and poll, `G`'s rule. A
+relative one moving down can only be known to reach the tail when the last
+frame is current (the memo is valid): then `lastScroll + delta <= 0` says so
+and it lands now. With the frame stale the builder decides, and its tail branch
+releases without reading; a stale frame while anchored means a poll just
+consumed, which means no pages were held, so there is nothing to catch up on.
+The one exception is `x` (which invalidates the memo and keeps the anchor)
+followed immediately by a `d` that reaches the tail with pages held: the frame
+releases, the next poll (≤ 500 ms) reattaches. Accepted; noted here.
 
 **The anchor is kept while a request is in flight.** The first implementation
 cleared it on the keypress, reasoning that the frame would set a new one. A
@@ -230,9 +264,13 @@ today; the builder clamps it to the top and reports the marker row.
 `G`, and any motion whose target reaches 0, clears both fields and calls
 `returnToTail()` — release and poll — unchanged.
 
-A search jump computes its offset from `bottomOffsetOfRecord` as today, keeps
-the match's group at the foot of the pane as today, and re-anchors from the
-frame.
+A search jump computes its offset from `bottomOffsetOfRecord` as today — the
+match's group starting on the pane's **top** row, which is what the arithmetic
+did all along; this document first said "foot", and the reviewer corrected it —
+and re-anchors from the frame. It is an absolute request: computed from the
+current records at the keypress, it can be made stale by a poll in the ≤ 16 ms
+before its frame, in which case the match's group sits that many rows above
+the top. One jump, not a held key; `n` again fixes it. Accepted; noted here.
 
 **`render` clears the request, not the pane.** A frame that returns before it
 composes the conversation — nothing selected, a workflow coordinator shell —
@@ -311,9 +349,32 @@ collapsed group and row five of the expanded one are different sentences. The
 pane landed mid-output with the record that output belongs to scrolled off the
 top — the anchor was held faithfully and the result was still disorienting.
 Snapping puts the record the reader was reading at the top of the pane, whole,
-which is what this document's user outcome asked for.
+which is what this document's user outcome asked for — unless less than a
+viewport remains below it once collapsed, in which case the pane fills from
+the tail and follows, with that record still on screen. Scenario 42 pins the
+second case; scenario 33 the first.
 
 Today's behaviour is neither: the offset is kept and the record changes.
+
+### A frame at the tail releases, unconditionally
+
+The first implementation released pages in the builder's tail branch only when
+the frame had arrived there from a position (`wasPositioned`). The adversarial
+round found the sequence that arrives there from nowhere: the session file is
+replaced under an anchored reader and, before the timer notices, they press
+`g`. `loadOlderPage` detects the rewrite, reattaches (`attachments++`, pages
+dropped), and **goes on paging the new file**, so the frame arrives holding
+pages under an anchor from the old attachment. The attachment check gave the
+place up — and cleared the request with it — so `wasPositioned` was false and
+nothing released: following, cursor parked, the child's next line never shown.
+The frozen transcript, through a door IV-0003 had not counted.
+
+Two rules replace the condition. The tail branch releases always — "following
+never holds pages" is the invariant, and a release with none held is a boolean
+check. And the attachment check keeps an *absolute* request (`g` is about the
+file, and is answered on the file that is there: its start) while a relative
+one, measured from a place that no longer exists, is dropped together with the
+pages it loaded on the way. Scenario 40.
 
 ### A memo is a frame of one attachment
 
@@ -330,7 +391,11 @@ the shape and fails without the term.
 
 ### The footer counts what it says
 
-`↓ N newer lines` prints the derived scroll, which now grows with appends.
+`↓ N newer lines` prints the derived scroll, which now grows with appends. It
+is printed only under a body that is the conversation: "22 newer lines" under
+"its session file is no longer on disk" is a count of lines below a frame that
+does not exist. The place is kept for when the file is back; the claim about
+it is not made. Scenario 38.
 When pages are held the cursor is parked and `tail paused` says so, as today.
 The two states the footer can be in are: counting up (live, anchored) and
 paused (history held). Neither is a fixed number wearing a live label.
@@ -360,12 +425,19 @@ paused (history held). Neither is a fixed number wearing a live label.
    scroll; no frame walks further than it did before. Render still does no
    I/O.
 8. Honest labels: the indicator's number is the frame's own count of lines
-   below it, so it climbs while a stopped reader stays put; the marker's
-   claims are unchanged, including that it survives being re-resolved.
+   below it, so it climbs while a stopped reader stays put, and it is not
+   printed under a body that is not the conversation; the marker's claims are
+   unchanged, including that it survives being re-resolved.
 9. Reads only (AGENTS.md 4).
 10. **A motion is answered by exactly one frame.** `scrollRequest` is set by a
     key and cleared by the next `render`, on every path through the pane
     including the ones that draw no conversation.
+11. **A frame at the tail releases**, however it got there.
+12. **An anchored frame is full** whenever the conversation from the place to
+    the tail, plus what the walk can reach above it, has `viewHeight` rows.
+13. **A motion cannot be moved by an append.** Its target is a row of a
+    record, resolved at frame time, not a count against a bottom the child
+    owns.
 
 ## Implementation locations and consumers
 
@@ -375,12 +447,17 @@ paused (history held). Neither is a fixed number wearing a live label.
   place up). `ChatMemo` carries the attachment its lines were drawn from. Rewired: `scrollChat`, the `g`/`G`/`x` handlers, `jumpToMatch`,
   the build block in `renderChat` (the old clamp is gone — the builder owns
   it), the width-change reset, `select`/`attachTail`, `atLoadedTop`,
-  `chatOptions` (carries no position), the indicator row, and one line in
-  `render` that clears the request.
+  `chatOptions` (carries no position), the indicator row (only under a
+  conversation), and one line in `render` that clears the request.
+  `ScrollRequest` is `{ from?: ChatAnchor; lines }`; `landOnTail()` is the
+  keypress-time tail landing; the memo key also carries `skippedEntries` and
+  `historyCapped`, the marker row's other inputs, which `poll()` can change
+  while appending nothing.
 - `src/session-view.ts` — new `ChatAnchor`; `ChatRenderOptions` gains
-  `anchor?`; `ChatWindow` gains `anchor` and `scroll`; `SessionTail` gains
-  `attachments`. `buildChatWindow`'s walk stops on the anchor's record and its
-  window resolve covers both modes. `bottomOffsetOfRecord` is unchanged and
+  `anchor?` and `anchorOffset?`; `ChatWindow` gains `anchor` and `scroll`;
+  `SessionTail` gains `attachments`. `buildChatWindow`'s walk reaches the
+  anchor's record and continues until the window fills and the offset's rows
+  exist; its window resolve covers both modes. `bottomOffsetOfRecord` is unchanged and
   still used by the search jump.
 - `scripts/fuzz-session-view.ts` — the state peek reads `lastScroll` and
   `chatAnchor`; invariant 3 rewritten against the frame; invariants 5 and 6
@@ -460,10 +537,11 @@ Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
 ### Harness scenarios (`npm run test:session-view`)
 
-Ten added, 29 → 39. Eight are the fixtures for the decisions above; two
-(38, 39) are the fixtures for what the review of the first implementation
-found, and fail at `aeca7fc` — that implementation — rather than at the
-parent, which is what they were written against.
+Thirteen added, 29 → 42. Eight are the fixtures for the decisions above; two
+(38, 39) for what the cold read of the first implementation found, failing at
+`aeca7fc`; three (40–42, plus 38's last assertion) for what the adversarial
+round found, failing at `48d8c45` — each verified in a worktree at that
+commit with this file copied in.
 
 **Seven of the first eight fail at `6f6a143`, this branch's parent, and pass here.**
 Verified by copying this file into a worktree at that commit, renaming
@@ -522,6 +600,20 @@ it covers was added in response to a frame that lost the marker.
     behind the parked cursor; a resize; a key. The frame is of the
     reattached tail. Fails with the memo's `attachments` term removed.
 
+40. **A rewrite detected while paging cannot leave the pane following with
+    pages held.** 1300 padded records; `u` `u`; the file replaced by 1400
+    different ones; `g`. The reattach happened inside `g`'s paging; the frame
+    is not following-with-pages; `g` landed on the new file's start; the
+    child's next line arrives after `G`.
+41. **A poll between the frame and the key does not turn up into down.**
+    Anchored; five records appended and consumed with no frame drawn; `K`.
+    The top row moves up by at most one record, never down. At `48d8c45`:
+    45 → 50.
+42. **A frame is never blank below a conversation that could fill it.**
+    Expanded tool groups, three rows up, `x`: the pane is full and shows the
+    tail including the reader's record. Then the terminal grows 40 → 60 rows
+    under a place: full again.
+
 IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
 covers the zero-row clamp against the anchor unchanged, and passes — the
 release now happens in the builder-reported branch instead of the old clamp.
@@ -534,26 +626,34 @@ stopped), plus the `poll` action that makes the third reachable.
 
 | | default (60 × 250) | deep (200 × 500) |
 |---|---|---|
-| result | clean | clean |
-| `anchored` | 4,076 | 28,903 |
-| `appendHeldAPlace` | 834 | 5,938 |
-| `historyLoaded` / `tailPaused` | 575 / 513 | 3,616 / 3,253 |
-| `capped` / `omissionMarker` | 107 / 155 | 548 / 756 |
+| result | clean | see Revision notes |
+| `anchored` | 4,119 | — |
+| `appendHeldAPlace` | 58 | — |
+| `historyLoaded` / `tailPaused` | 717 / 603 | — |
+| `capped` / `omissionMarker` | 107 / 155 | — |
 
-`appendHeldAPlace` counts the times invariant 5 ran with a non-empty top row,
-so it is the honest answer to whether the check has teeth rather than passing
-vacuously — **and its first version was itself vacuous.** It compared
-`frame[2]` of the whole panel, reasoning from `renderChat`'s shape; but
-`render` returns the panel — border, stats strip, list and chat side by side —
-and its third row is the stats strip, which an append never changes. The
-check passed 906 times, and the counter called that coverage because the
-strip's border characters are not blank. The row compared is now the
-conversation window's own first line, read off the memo the frame was drawn
-from. The numbers above are from the corrected check; the earlier 906 / 6,340
-were counts of a comparison that could not fail. IV-0003 recorded the same
-lesson about its fuzz's first two runs; this is the third instance, and the
-argument for keeping it is unchanged: the assertions need the scrutiny their
-subject gets.
+`appendHeldAPlace` is the honest answer to whether the append check has teeth
+— **and it took three versions to become one.** The first compared `frame[2]`
+of the whole panel: `render` returns the panel — border, stats strip, list and
+chat side by side — and its third row is the stats strip, which an append
+never changes; it passed 906 times. The second compared the window's own first
+line, but only when the anchor was *unchanged*, so a builder that drifted and
+reported the drifted place was never looked at — the adversarial reviewer
+injected a one-row drift and 20 × 250 stayed clean — and it counted a memo
+compared with itself as coverage, because a write the tail has not consumed
+rebuilds nothing: 681 of its 834 "hits" were that. The third asserts the
+**place itself** — record and line — after an append-only step whenever the
+held record is still resident and the frame's geometry did not flip, then the
+row under it, and counts only frames that were rebuilt. The same injected
+drift now fails 16 times in 20 seeds. Fifty-eight is small; the scenario suite
+carries this invariant (30, 31, 34, 41), and a small honest number beats a
+large one that cannot fail. IV-0003 recorded the same lesson about its fuzz's
+first two runs; the argument for keeping the fuzz is unchanged: the assertions
+need the scrutiny their subject gets.
+
+The fuzz also gained a `rewrite in place, large` shape (4 MiB, rare), because
+its rewrites were all under the attach window and no page could ever be held
+after a reattach — the shape scenario 40 needed was unreachable.
 
 The fuzz also found the one defect this implementation shipped and fixed: a
 `scrollRequest` left set by a frame that returned before composing the
@@ -574,15 +674,23 @@ whole script are shown as a range because one run does not separate 2.4 from
 |---|---|---|
 | frame while stopped, 400 resident, appends landing (median) | 2.44 – 2.52 ms | 2.19 – 2.75 ms |
 | same, worst of 40 | 4.9 – 7.7 ms | 5.1 – 6.9 ms |
-| `g` on the 50.1 MiB session, cold | 1598 ms | 1595 ms |
-| `g` warm | 1.5 ms | 1.5 ms |
-| cold search jump at that depth | 15 – 17 ms | 15 – 18 ms |
+| `g` on the 50.1 MiB session, cold | 1598 ms | 1559 – 1595 ms |
+| `g` warm, memo valid | 1.5 ms | 1.5 – 1.6 ms |
+| `g` warm, frame rebuilt from a warm cache | — | 3.7 – 3.9 ms |
+| search jump at that depth, cache warm from `g` | 15 – 17 ms | 15 – 18 ms |
 | `G` back to the tail | 2 ms | 2 ms |
 
+The "after" column was re-measured after the walk change (scenario 42's fix):
+the frame while stopped is 2.43 – 2.56 ms, unchanged. The first version of
+this table called the jump "cold"; after `g` every record it walks is cached,
+and the reviewer's 1.8 ms cold-jump figure is not in tension with these. The
+"warm" row was one number; the reviewer measured 3.3 ms and this measured 1.5,
+because one rebuilt the frame and one did not. Both are now stated.
+
 Unchanged, which is the expected result and the reason the resolve was allowed
-to move into the builder: the anchored walk visits the same records the
-scroll-based walk did, from the same per-record cache, and stops on a record
-instead of on a line count.
+to move into the builder: the anchored walk visits at least the records the
+scroll-based walk did — through the anchor, then until the window fills — from
+the same per-record cache.
 
 **400 resident is the worst case, not a middling one.** Holding a place makes
 the walk proportional to the reader's distance from the tail, which grows as
@@ -669,12 +777,16 @@ fields, so the first half cannot happen by construction. Every path that
 clears a place releases or has nothing to release: the width change, `G`,
 `scrollChat` reaching zero and `jumpToMatch` landing on the tail all call
 `releaseHistory` (via `returnToTail`); the builder-reported tail branch calls
-it whenever the pane had a place; `select` and `attachTail` discard the whole
-`SessionTail`. The one that does not call it is the attachment-change reset —
-and it cannot need to, because `attachments` is incremented in the same block
-of `poll()` that sets `historyPages = 0`. An attachment change *is* a release.
-The fuzz's own "following must never hold pages" ran clean across 200 × 500
-steps on top of that argument.
+it **unconditionally**; `select` and `attachTail` discard the whole
+`SessionTail`. The first answer here said the attachment-change reset "cannot
+need to, because an attachment change *is* a release" — `attachments` is
+incremented in the block of `poll()` that sets `historyPages = 0`. **That was
+wrong**, and the adversarial round showed why: `loadOlderPage` reattaches
+inside its own loop and then keeps paging the *new* file, so pages can be held
+under an attachment change. The reset now releases unless it keeps an absolute
+request for the frame to answer, and the tail branch releases regardless.
+Scenario 40. The fuzz's "following must never hold pages" had run clean across
+200 × 500 steps because none of its rewrites exceeded the attach window.
 
 **Can the anchor name a record whose group renders zero rows?** Not from the
 pane, which only ever stores an anchor the builder reported, and the report
@@ -745,5 +857,28 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
   - The search jump's tail landing cleared two of the three position fields;
     it uses `resetChatPosition` like every other path now. Harmless in
     practice because that frame always rebuilds, and not worth a fixture.
-- Gauntlet not yet run. The review plan above is the next step, and the four
-  questions are answered rather than open.
+- Adversarial round, a second model reading the committed branch cold in its
+  own worktree with orders to prove every finding by running code. Five
+  findings, all reproduced here before being acted on, all fixed, three with
+  new fixtures and one with the fuzz reworked:
+  - **A rewrite detected inside `loadOlderPage` left the pane following with
+    pages held** — the frozen transcript. Absolute requests survive the
+    attachment reset; the tail branch releases unconditionally. Scenario 40.
+  - **A poll in pi's render debounce turned "up one" into a jump down** by
+    the records it had consumed. Motions are relative to the place; the
+    builder walks for the rows they ask for. Scenario 41.
+  - **The anchored walk under-filled the pane** after `x` collapsed the
+    groups below the reader or the terminal grew: twelve rows of twenty-two,
+    following. The walk fills the window. Scenario 42.
+  - **The fuzz's append invariant could not see a drifting builder** and 82 %
+    of its teeth count compared a memo with itself. It asserts the place now
+    and counts rebuilt frames only; an injected drift fails 16 × in 20 seeds.
+  - The indicator printed under "no longer on disk". Suppressed; the place is
+    kept. Scenario 38.
+  Also from that round: the search-landing wording ("foot" → top row), the
+  false "an attachment change is a release", the "same records" claim, the
+  warm-`g` and "cold jump" labels, and `AGENTS.md`'s "fifteenth". The
+  reviewer's numbers (drift table, `g` cold, `G`, no cost regression)
+  reproduced this document's.
+- The pi-subagents gauntlet with escalating third-party models has not been
+  run. The review plan above stands.
