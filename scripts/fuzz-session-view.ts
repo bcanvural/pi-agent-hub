@@ -127,6 +127,7 @@ function run(seed: number, steps: number): void {
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
+		chatMemo?: { lines: string[] };
 		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
 	/** What the last frame put at the top of the pane, and the place it was
@@ -265,18 +266,22 @@ function run(seed: number, steps: number): void {
 			// — a trim that ate the anchored record legitimately moves them to
 			// the oldest one left, and a resize legitimately returns them to
 			// the tail.
+			// The row compared is the conversation window's own first line, read
+			// off the memo the frame was drawn from. `frame` is the whole panel —
+			// border, stats strip, list and chat side by side — and its third
+			// row is the stats strip, which an append never changes: the first
+			// version of this check compared that, passed 906 times, and
+			// proved nothing. A check that cannot fail is not coverage.
 			const appendOnly = action.startsWith("child wrote") || action === "half a line flushed" || action === "poll";
 			const anchor = state.chatAnchor;
+			const topRow = state.chatMemo?.lines[0];
 			if (appendOnly && heldAnchor !== undefined && anchor !== undefined
 				&& anchor.record === heldAnchor.record && anchor.line === heldAnchor.line) {
-				const topRow = frame[2];
 				if (topRow !== heldRow) {
 					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `top row moved: ${JSON.stringify((heldRow ?? "").slice(0, 40))} → ${JSON.stringify((topRow ?? "").slice(0, 40))}`);
 				} else if ((topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
 			}
-			// `frame` is [header, "", ...body] for these rows: the fuzz's runs
-			// are all `running`, which is the state that carries no reason row.
-			heldRow = frame[2];
+			heldRow = topRow;
 			heldAnchor = anchor === undefined ? undefined : { record: anchor.record, line: anchor.line };
 			// The parking rule. Following while pages are held means the forward
 			// cursor is stopped and the pane believes it is live: the frozen

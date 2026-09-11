@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
 **Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 8 new scenarios (7 of which fail at the parent commit), 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; gauntlet: not run  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 10 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; one cold read of the diff by a second model found four defects, all fixed with fixtures (see Revision notes); gauntlet: not run  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -215,6 +215,15 @@ carry what a single `chatScroll` used to:
 so two presses before one frame accumulate the way a held key does, and a
 delta is always against the frame the reader was looking at.
 
+**The anchor is kept while a request is in flight.** The first implementation
+cleared it on the keypress, reasoning that the frame would set a new one. A
+frame that cannot build — the file gone, nothing selected — then cleared the
+request and left the pane with no place and `lastScroll` still counting the
+one it had: `follow` true, `↓ 22 newer lines` under "no longer on disk".
+Keeping the anchor makes a request a pending *change* to a place rather than a
+gap between places; the frame that answers it replaces the anchor, and a frame
+that cannot answer leaves the reader exactly where they were. Scenario 38.
+
 `g` requests `Number.MAX_SAFE_INTEGER`, after loading history to the start as
 today; the builder clamps it to the top and reports the marker row.
 
@@ -306,6 +315,19 @@ which is what this document's user outcome asked for.
 
 Today's behaviour is neither: the offset is kept and the record changes.
 
+### A memo is a frame of one attachment
+
+The memo key gains `attachments`. A release or a rewrite replaces every record
+and can land on the same record count with the same truncated head — a child
+pinned at the 400-record cap does exactly that — and the key had no other way
+to tell, so a frame drawn from the parked records was shown over the
+reattached tail while the pane said it was following. Pre-existing on `main`
+(the old key had the same blind spot), reachable only through the resize
+path's release-without-read followed by a key whose resync reattaches, and
+only when pages were held without adding records; but the counter this
+initiative introduced makes it one comparison to close. Scenario 39 constructs
+the shape and fails without the term.
+
 ### The footer counts what it says
 
 `↓ N newer lines` prints the derived scroll, which now grows with appends.
@@ -350,7 +372,7 @@ paused (history held). Neither is a fixed number wearing a live label.
 - `src/hub.ts` — `chatScroll` and the stored `follow` are gone. In their
   place: `chatAnchor`, `chatAnchorAttachment`, `scrollRequest`, `lastScroll`,
   a `follow` getter, and `resetChatPosition()` (the one place that gives a
-  place up). Rewired: `scrollChat`, the `g`/`G`/`x` handlers, `jumpToMatch`,
+  place up). `ChatMemo` carries the attachment its lines were drawn from. Rewired: `scrollChat`, the `g`/`G`/`x` handlers, `jumpToMatch`,
   the build block in `renderChat` (the old clamp is gone — the builder owns
   it), the width-change reset, `select`/`attachTail`, `atLoadedTop`,
   `chatOptions` (carries no position), the indicator row, and one line in
@@ -438,9 +460,12 @@ Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
 ### Harness scenarios (`npm run test:session-view`)
 
-Eight added, 29 → 37, each the fixture for one decision above.
+Ten added, 29 → 39. Eight are the fixtures for the decisions above; two
+(38, 39) are the fixtures for what the review of the first implementation
+found, and fail at `aeca7fc` — that implementation — rather than at the
+parent, which is what they were written against.
 
-**Seven of the eight fail at `6f6a143`, this branch's parent, and pass here.**
+**Seven of the first eight fail at `6f6a143`, this branch's parent, and pass here.**
 Verified by copying this file into a worktree at that commit, renaming
 `lastScroll` back to `chatScroll` and turning the one anchor-identity
 assertion into its `follow` equivalent, so what runs there tests behaviour
@@ -485,6 +510,18 @@ it covers was added in response to a frame that lost the marker.
     marker and the row under it survive being re-resolved, which is the
     fixed-point property stated as a test.
 
+38. **A motion while the file is gone leaves the reader where they were.**
+    `u` `u`, the file removed, the poll noticing, then `u` again: not
+    following, the anchor kept, the indicator counting the same place, and
+    `follow === (lastScroll === 0)` holding.
+39. **A reattach landing on the same shape does not wear the old frame.** A
+    13 MiB line ahead of 400 short records, so one motion at the loaded top
+    holds pages without adding a record (the line exceeds the attach window
+    plus one motion's 8 MiB budget — a 1.3 MB line was crossed in one press
+    and reached byte zero, which is a different shape); 400 more written
+    behind the parked cursor; a resize; a key. The frame is of the
+    reattached tail. Fails with the memo's `attachments` term removed.
+
 IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
 covers the zero-row clamp against the anchor unchanged, and passes — the
 release now happens in the builder-reported branch instead of the old clamp.
@@ -498,14 +535,25 @@ stopped), plus the `poll` action that makes the third reachable.
 | | default (60 × 250) | deep (200 × 500) |
 |---|---|---|
 | result | clean | clean |
-| `anchored` | 4,121 | 29,030 |
-| `appendHeldAPlace` | 906 | 6,340 |
-| `historyLoaded` / `tailPaused` | 575 / 513 | 3,620 / 3,257 |
-| `capped` / `omissionMarker` | 107 / 149 | 548 / 750 |
+| `anchored` | 4,076 | 28,903 |
+| `appendHeldAPlace` | 834 | 5,938 |
+| `historyLoaded` / `tailPaused` | 575 / 513 | 3,616 / 3,253 |
+| `capped` / `omissionMarker` | 107 / 155 | 548 / 756 |
 
 `appendHeldAPlace` counts the times invariant 5 ran with a non-empty top row,
 so it is the honest answer to whether the check has teeth rather than passing
-vacuously.
+vacuously — **and its first version was itself vacuous.** It compared
+`frame[2]` of the whole panel, reasoning from `renderChat`'s shape; but
+`render` returns the panel — border, stats strip, list and chat side by side —
+and its third row is the stats strip, which an append never changes. The
+check passed 906 times, and the counter called that coverage because the
+strip's border characters are not blank. The row compared is now the
+conversation window's own first line, read off the memo the frame was drawn
+from. The numbers above are from the corrected check; the earlier 906 / 6,340
+were counts of a comparison that could not fail. IV-0003 recorded the same
+lesson about its fuzz's first two runs; this is the third instance, and the
+argument for keeping it is unchanged: the assertions need the scrutiny their
+subject gets.
 
 The fuzz also found the one defect this implementation shipped and fixed: a
 `scrollRequest` left set by a frame that returned before composing the
@@ -683,5 +731,19 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
   record of a session pinned at the 400-record cap is standing on records the
   trim is dropping, and moves to the oldest one left. Both alternatives are
   the failures IV-0003 measured.
+- Reviewed once, cold, by a second model reading the committed diff against
+  this document. Four findings, all fixed, two with new fixtures:
+  - **The fuzz's append invariant was vacuous** — it compared the panel's
+    stats strip. Corrected to the window's own first line; the numbers in the
+    Fuzz section are from the corrected check.
+  - **A motion dropped the anchor before the frame answered it**, so a frame
+    that could not answer left the pane following with a stale indicator.
+    The anchor is now kept in flight. Scenario 38.
+  - **The memo key could not see a reattach** that landed on the same count
+    and truncated head. `attachments` joins the key. Scenario 39, whose
+    fixture needed a 13 MiB line to hold a page without a record.
+  - The search jump's tail landing cleared two of the three position fields;
+    it uses `resetChatPosition` like every other path now. Harmless in
+    practice because that frame always rebuilds, and not worth a fixture.
 - Gauntlet not yet run. The review plan above is the next step, and the four
   questions are answered rather than open.

@@ -66,6 +66,12 @@ const COMPOSER_MAX_CHARS = 8000;
 type Mode = "nav" | "compose" | "search" | "confirmStop";
 
 interface ChatMemo {
+	/** Which attachment's records these lines were drawn from. A release or a
+	 * rewrite replaces every record and can land on the same count with the
+	 * same truncated head — a child pinned at the 400-record cap does exactly
+	 * that — and a frame of the old records shown over the new ones is the
+	 * frozen transcript wearing a valid memo. */
+	attachments: number;
 	recordCount: number;
 	truncatedHead: boolean;
 	width: number;
@@ -279,7 +285,14 @@ export class AgentHubComponent {
 	 * that turns it into an anchor. A motion is a quantity — half a pane, all
 	 * the way — and only the frame it asks for knows which record that lands
 	 * on. Set only when non-zero: arriving at the tail is following, and
-	 * following is having no position at all. */
+	 * following is having no position at all.
+	 *
+	 * The anchor is kept while this is in flight, not cleared: the frame that
+	 * answers the motion replaces it. A frame that cannot answer — the file is
+	 * gone, nothing is selected — then leaves the reader where they were,
+	 * rather than following with the indicator still counting the place they
+	 * had. Measured: `u` while the file was missing produced a pane that said
+	 * `↓ 22 newer lines` under "no longer on disk" and claimed to be following. */
 	private scrollRequest: number | undefined;
 	/** The scroll the last frame resolved. Not the position — the anchor is —
 	 * but a motion is a delta against the frame the reader was looking at, and
@@ -1517,13 +1530,14 @@ export class AgentHubComponent {
 		// this asks for is what turns that quantity into the anchor that holds
 		// it there while the child keeps writing.
 		const target = Math.max(0, offset - this.lastChatHeight);
-		this.chatAnchor = undefined;
-		this.scrollRequest = target > 0 ? target : undefined;
 		// Landing on the tail is landing on the tail, however the reader got
 		// there: the pages go back, or following would be following a parked
 		// cursor.
-		if (target === 0) {
+		if (target > 0) {
+			this.scrollRequest = target;
+		} else {
 			const fromNewest = this.searchMatches.length - 1 - this.searchCursor;
+			this.resetChatPosition();
 			this.returnToTail();
 			// Handing the pages back reattaches, so every record the match set
 			// names is a different object now — including the ones whose text
@@ -1615,7 +1629,6 @@ export class AgentHubComponent {
 			// lands on the marker row above the oldest record, and the anchor
 			// it reports back is what keeps the start of the conversation at
 			// the top of the pane while the child writes underneath it.
-			this.chatAnchor = undefined;
 			this.scrollRequest = Number.MAX_SAFE_INTEGER;
 			this.chatMemo = undefined;
 			this.tui.requestRender();
@@ -1872,7 +1885,6 @@ export class AgentHubComponent {
 				this.returnToTail();
 			}
 		} else {
-			this.chatAnchor = undefined;
 			this.scrollRequest = next;
 			this.chatMemo = undefined;
 		}
@@ -2481,6 +2493,7 @@ export class AgentHubComponent {
 				this.chatMemo.expandedTools === this.expandedTools &&
 				this.chatMemo.anchor === this.chatAnchor &&
 				this.chatMemo.liveStamp === liveStamp &&
+				this.chatMemo.attachments === this.tail.attachments &&
 				this.chatMemo.recordCount === this.tail.records.length &&
 				this.chatMemo.truncatedHead === this.tail.truncatedHead;
 			if (!memoValid) {
@@ -2517,6 +2530,7 @@ export class AgentHubComponent {
 				}
 				this.lastScroll = built.scroll;
 				this.chatMemo = {
+					attachments: this.tail.attachments,
 					recordCount: this.tail.records.length,
 					truncatedHead: this.tail.truncatedHead,
 					width,

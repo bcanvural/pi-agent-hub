@@ -1515,5 +1515,98 @@ await scenario("g holds the marker row, not the record under it", root => {
 	}
 });
 
+// 38 ── Review round: a motion the frame cannot answer. The first
+// implementation dropped the anchor the moment a key set a scroll request, so a
+// frame with no conversation to resolve against — the file gone — cleared the
+// request and left the pane following, with `lastScroll` still counting the
+// place it had just given up: `↓ 22 newer lines` under "no longer on disk".
+await scenario("a motion while the file is gone leaves the reader where they were", async root => {
+	const { hub, file } = anchoredHub(root, "gone", 60);
+	try {
+		hub.render(120);
+		hub.handleInput("u");
+		hub.handleInput("u");
+		hub.render(120);
+		const held = newerCount(hub)!;
+		assert(held > 0 && place(hub).chatAnchor !== undefined, "the reader has a place");
+
+		fs.rmSync(file);
+		await sleep(TAIL_POLL_MS + 150);
+		assert(hub.render(120).join("\n").includes("no longer on disk"), "the pane says the file is gone");
+
+		hub.handleInput("u");
+		const frame = hub.render(120).join("\n");
+		assert.equal(place(hub).follow, false, "a frame that could not answer the motion does not resume following");
+		assert.notEqual(place(hub).chatAnchor, undefined, "the place is kept for when the file is back");
+		assert.equal(newerCount(hub), held, "and what the indicator counts is still that place");
+		assert.equal(place(hub).follow, place(hub).lastScroll === 0, "following and having nothing below agree");
+		assert(frame.includes("no longer on disk"), "over the same honest message");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 39 ── Review round: a memo is a frame of one attachment. A reattach replaces
+// every record and can land on the same count with the same truncated head,
+// and the memo key had neither way to tell — so the pane kept drawing the
+// parked records over the reattached tail while saying it followed. The shape
+// that reaches it: pages held with the count unchanged, a child writing past
+// the cap meanwhile, then the resize path's release-without-read and a key
+// whose resync reattaches to a tail of exactly 400 again.
+//
+// Holding pages without records takes a line longer than the attach window
+// PLUS one motion's read budget (4 + 8 MiB): a motion reads until it has
+// records to show, so anything shorter is crossed in one press and the head
+// reaches byte zero — which changes the shape and hides the hole. A 1.3 MB
+// line, the first version of this fixture, did exactly that.
+await scenario("a reattach landing on the same shape does not wear the old frame", root => {
+	const file = path.join(root, "same-shape.jsonl");
+	const lines = [
+		JSON.stringify({ type: "session-info", id: "same-shape" }),
+		JSON.stringify({ type: "message", message: { role: "user", content: "GIANT" }, padding: "G".repeat(13_000_000) }),
+	];
+	for (let index = 0; index < 400; index++) lines.push(message(index));
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "same-shape", "running");
+	const state = hub as unknown as { follow: boolean; tail: { records: unknown[]; truncatedHead: boolean; historyLoaded: boolean; attachments: number; poll(): boolean } };
+	try {
+		hub.render(120);
+		assert.equal(state.tail.records.length, 400, "the attach window holds exactly the short records");
+		assert(state.tail.truncatedHead, "with the giant line above them");
+
+		// Up to the loaded top and one more: the page lands inside the giant
+		// line, holds no records, and parks the cursor.
+		for (let press = 0; press < 200 && !state.tail.historyLoaded; press++) {
+			hub.handleInput("\x1b[5~");
+			hub.render(120);
+		}
+		assert(state.tail.historyLoaded, "a page is held");
+		assert.equal(state.tail.records.length, 400, "and it brought no records");
+		assert(state.tail.truncatedHead, "the head is still above");
+		const attachment = state.tail.attachments;
+
+		// The child writes past the cap; the parked cursor consumes none of it.
+		fs.appendFileSync(file, `${Array.from({ length: 400 }, (_, index) => message(400 + index)).join("\n")}\n`);
+		// A resize releases without reading and draws a frame from the parked
+		// records — whose count and truncated head the reattached tail will
+		// match exactly.
+		hub.render(100);
+		assert.equal(state.follow, true, "the resize returned to the tail");
+		assert.equal(state.tail.attachments, attachment, "without reading yet");
+
+		// A key nav mode ignores: its resync reattaches, and nothing else
+		// touches the memo.
+		hub.handleInput("\x1b[C");
+		const frame = hub.render(100).join("\n");
+		assert.equal(state.tail.attachments, attachment + 1, "the key's resync reattached");
+		assert.equal(state.tail.records.length, 400, "to the same count");
+		assert(state.tail.truncatedHead, "with the same truncated head");
+		assert(frame.includes("MESSAGE-799"), "and the frame is of the reattached tail, not the parked one");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
