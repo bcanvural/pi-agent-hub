@@ -103,9 +103,13 @@ mean two different things depending on hidden state.
 one-builder half stands; the position half does not. A distance from the
 bottom is moved by every append, so a reader who pressed `g` on a fully
 resident session watched the first record slide out the top (measured there).
-Position becomes a record plus a line within it, resolved to a bottom offset
-per frame; the builder, the newest-first walk, and the clamp below are
-unchanged.
+Position becomes a record plus a line within it. The newest-first walk stands;
+the rest of this paragraph was written before the work and is wrong about it.
+The resolve lives *inside* `buildChatWindow`, because a position computed
+outside it is off by the marker row and the trailing blanks the window pops;
+the builder gained the anchor inputs, the anchor and scroll outputs, and a new
+stopping rule; and the render clamp below is gone from the pane, which is what
+the builder now owns.
 
 `chatScroll` stays "lines up from the newest". There is no top-anchored mode
 and no second window builder. Loading a page makes the walk go further; the

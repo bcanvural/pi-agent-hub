@@ -1367,6 +1367,17 @@ await scenario("expanding tool output keeps the record the reader is on", root =
 	assert(expandedHeight > collapsedHeight * 1.4, `expanding must change the fixture's height (${collapsedHeight} → ${expandedHeight})`);
 
 	const hub = hubFor(file, root, "expand", "running");
+	// Which record the pane is holding, as opposed to which records are on the
+	// screen. "Still visible somewhere" was the first version of this check and
+	// it could not fail: a reviewer deleted the snap — leaving the reader four
+	// rows into expanded tool output with the record it belongs to above the
+	// fold — and all 47 scenarios passed, because the record was still drawn
+	// further down. The claim is that it is at the TOP, whole.
+	const anchoredId = (): number | undefined => {
+		const record = place(hub).chatAnchor?.record as { message?: { content?: unknown } } | undefined;
+		const found = record === undefined ? null : /MESSAGE-(\d+)/.exec(JSON.stringify(record.message?.content ?? ""));
+		return found === null ? undefined : Number(found[1]);
+	};
 	try {
 		hub.render(120);
 		hub.handleInput("u");
@@ -1374,13 +1385,14 @@ await scenario("expanding tool output keeps the record the reader is on", root =
 		const before = topId(hub);
 		assert(before !== undefined && before > 0, "the reader is somewhere inside the conversation");
 
-		hub.handleInput("x");
-		hub.render(120);
-		assert(renderedIds(hub.render(120).join("\n")).includes(before), `expanding keeps MESSAGE-${before} on the screen`);
-
-		hub.handleInput("x");
-		hub.render(120);
-		assert(renderedIds(hub.render(120).join("\n")).includes(before), "and so does collapsing again");
+		for (const toggle of ["expanding", "collapsing again"]) {
+			hub.handleInput("x");
+			hub.render(120);
+			const held = anchoredId();
+			assert.equal(place(hub).chatAnchor?.line, 0, `${toggle} puts the reader on their record's first row`);
+			assert.equal(topId(hub), held, `${toggle} draws that record at the top of the pane, not merely on screen`);
+			assert(held !== undefined && Math.abs(held - before!) <= 1, `${toggle} keeps the record they were reading (MESSAGE-${held} for MESSAGE-${before})`);
+		}
 	} finally {
 		hub.dispose();
 	}
@@ -1505,9 +1517,18 @@ await scenario("g holds the marker row, not the record under it", root => {
 
 		// No key, no append: the same place has to draw the same frame, or the
 		// pane would walk itself a row per render.
+		//
+		// Each frame is forced through a rebuild. Without that this loop reads
+		// the memo three times and asserts against a cached string — it passed
+		// with the `line = −1` convention deleted, which is the one defect it
+		// exists to catch, because the resolve it claims to exercise never ran.
+		// A gauntlet reviewer found it by deleting the convention and watching
+		// all 47 scenarios pass.
 		for (let frame = 0; frame < 3; frame++) {
+			hub.invalidate();
 			const again = hub.render(120).join("\n");
-			assert(again.includes("earlier conversation omitted"), `frame ${frame}: the marker survives being re-resolved`);
+			assert.equal(place(hub).chatAnchor?.line, -1, `frame ${frame}: the place is still the marker row above the oldest record`);
+			assert(again.includes("earlier conversation omitted"), `frame ${frame}: so the marker survives being re-resolved`);
 			assert.equal(topId(hub), top, `frame ${frame}: and so does the row under it`);
 		}
 	} finally {

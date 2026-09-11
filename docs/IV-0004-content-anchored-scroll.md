@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
 **Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed four times: a cold read of the diff (four defects), then three adversarial rounds by a second model with probes and a live exchange (five defects; four more plus two of this document's justifications shown false; then one defect in the fixes themselves), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed four times before the gauntlet: a cold read of the diff (four defects), then three adversarial rounds by a second model with probes and a live exchange (five defects; four more plus two of this document's justifications shown false; then one defect in the fixes themselves). The prescribed `pi-subagents` gauntlet is running; round 1 is recorded in the Revision notes. All findings reproduced, fixed, and pinned  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -384,7 +384,8 @@ Snapping puts the record the reader was reading at the top of the pane, whole,
 which is what this document's user outcome asked for — unless less than a
 viewport remains below it once collapsed, in which case the pane fills from
 the tail and follows, with that record still on screen. Scenario 42 pins the
-second case; scenario 33 the first.
+second case; scenario 33 the first, and only since the gauntlet's first round,
+which showed 33 could not tell "at the top" from "somewhere on screen".
 
 Today's behaviour is neither: the offset is kept and the record changes.
 
@@ -616,15 +617,19 @@ it covers was added in response to a frame that lost the marker.
     nothing left to count.
 32. **A search jump stays on its match while the child writes** — same row of
     the same record after twenty appended records.
-33. **Expanding tool output keeps the record the reader is on**, both ways.
-    Two fixture lessons live in this one: the first version called a tool pi
-    has **no** registered renderer for (`echo`), which draws identical rows
-    collapsed and expanded — the scenario passed against the defect. The
-    second version measured the height change off `linesKnown`, which counts
-    what a *walk* produced and therefore shrinks as groups grow. The fixture's
-    height is now measured off the builder directly, at a scroll past the
-    whole conversation, and the discriminating assertion is what the reader
-    can see.
+33. **Expanding tool output keeps the record the reader is on**, both ways —
+    at the **top** of the pane, whole: the place is `line = 0` and the record
+    it names is the frame's first. Three fixture lessons live in this one. The
+    first version called a tool pi has **no** registered renderer for
+    (`echo`), which draws identical rows collapsed and expanded, so it passed
+    against the defect. The second measured the height change off
+    `linesKnown`, which counts what a *walk* produced and therefore shrinks as
+    groups grow; the fixture's height is now measured off the builder
+    directly, at a scroll past the whole conversation. The third asserted only
+    that the record was still *somewhere* on screen — the gauntlet's first
+    round deleted the snap, leaving the reader four rows into expanded output
+    with their record above the fold, and all 47 scenarios passed, because the
+    record was still drawn further down.
 34. **A result landing under the anchored record does not move it.** The
     sharpest one: the lines arrive *inside* the anchor's own group, below the
     anchor row, and that group is never cached because its call is pending.
@@ -635,9 +640,13 @@ it covers was added in response to a frame that lost the marker.
 36. **A rewrite under the reader returns them to the tail**, with no anchor
     into the conversation that is gone left behind.
 37. **`g` holds the marker row, not the record under it.** A session too big
-    to page whole; `g`; then three more frames with no key and no append. The
-    marker and the row under it survive being re-resolved, which is the
-    fixed-point property stated as a test.
+    to page whole; `g`; then three more frames, **each forced through a
+    rebuild**, with no key and no append. The place is still `line = −1`, the
+    marker is still drawn, and so is the row under it — the fixed-point
+    property stated as a test. Without the forced rebuild this loop read the
+    memo three times and asserted against a cached string: the gauntlet's
+    first round deleted the `line = −1` convention, and all 47 scenarios and
+    the fuzz passed.
 
 38. **A motion while the file is gone leaves the reader where they were.**
     `u` `u`, the file removed, the poll noticing, then `u` again: not

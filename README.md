@@ -40,7 +40,10 @@ path and pi opens the whole thing.
 Wherever you stop, you stay: the pane holds your place by the record you are
 reading, so a child that keeps writing adds to the bottom instead of walking
 you down its conversation. The `↓ N newer lines` count is what moves. Only you
-move the view — scrolling, a search jump, or `G`.
+move the view — scrolling, a search jump, or `G`. The exception is standing on
+the very oldest record of a child that has passed the 400-record window: those
+records are being dropped as it writes, so the pane keeps you on the oldest one
+left and says so above it.
 
 Returning to the live tail — `G`, or simply scrolling back down — hands the
 pages back, so nothing accumulates behind you. While you are reading history
