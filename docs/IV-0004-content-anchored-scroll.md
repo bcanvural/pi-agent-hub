@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
 **Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 13 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed twice: a cold read of the diff (four defects) and an adversarial round by a second model with probes (five defects, three serious), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed three times: a cold read of the diff (four defects), then two adversarial rounds by a second model with probes and a live exchange (five defects, then four more plus two of this document's justifications shown false), all reproduced, fixed, and pinned (see Revision notes); the pi-subagents gauntlet with escalating third-party models: not run  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -182,7 +182,11 @@ frame corrected it, but in real pi the next frame comes with the next
 equivalent to the old `index < 0` post-decrement for every input. An anchor
 whose record is not resident finds nothing to stop on, walks everything, and
 lands at `top = 0` — which is the trim fallback the design already wanted.
-Scenario 42.
+Scenario 42. The over-walk is bounded: at most one group per stopping
+predicate plus `anchor.line` rows (the rows-above count starts at the group's
+first row, not the anchor row); the reviewer's sweep of 13,923 builds found a
+worst over-walk of 11 rows, one multi-line group, and no under-filled window
+short of `atOldest`.
 
 ### The marker row is a place: `line = −1`
 
@@ -240,14 +244,22 @@ a held key does.
 
 **Landing on the tail.** An absolute request that accumulates to zero is at
 the tail and lands there on the keypress — release and poll, `G`'s rule. A
-relative one moving down can only be known to reach the tail when the last
-frame is current (the memo is valid): then `lastScroll + delta <= 0` says so
-and it lands now. With the frame stale the builder decides, and its tail branch
-releases without reading; a stale frame while anchored means a poll just
-consumed, which means no pages were held, so there is nothing to catch up on.
-The one exception is `x` (which invalidates the memo and keeps the anchor)
-followed immediately by a `d` that reaches the tail with pages held: the frame
-releases, the next poll (≤ 500 ms) reattaches. Accepted; noted here.
+relative one moving down can be known to reach the tail at the keypress only
+while `lastScroll`, the last frame's count of what was below it, is still
+true. The first version took "still true" to mean "the memo is still valid",
+and justified the fallback with "a stale frame while anchored means a poll
+just consumed, which means no pages were held". **Both halves were wrong**,
+and the second review showed how: the memo is also cleared by a *keypress*,
+so a held `d` — two presses inside one debounce — sent its second press to
+the builder, whose tail branch releases without reading, and the parked
+child's newest line waited for the next poll. What actually makes the count
+stale is a consuming poll or a change of every group's height, and that is
+what `frameStale` records: set by `invalidate()` (the timer's poll, `x`),
+cleared when a frame is built, untouched by a motion. `reachesTail(lines)` is
+`!frameStale && lastScroll + lines <= 0`; when it holds, the press lands now.
+Scenario 43. What remains is the honest form of the exception: after `x` with
+pages held, a `d` that reaches the tail goes through the builder and the
+reattaching read is the next poll's, ≤ 500 ms.
 
 **The anchor is kept while a request is in flight.** The first implementation
 cleared it on the keypress, reasoning that the frame would set a new one. A
@@ -264,13 +276,18 @@ today; the builder clamps it to the top and reports the marker row.
 `G`, and any motion whose target reaches 0, clears both fields and calls
 `returnToTail()` — release and poll — unchanged.
 
-A search jump computes its offset from `bottomOffsetOfRecord` as today — the
-match's group starting on the pane's **top** row, which is what the arithmetic
-did all along; this document first said "foot", and the reviewer corrected it —
-and re-anchors from the frame. It is an absolute request: computed from the
-current records at the keypress, it can be made stale by a poll in the ≤ 16 ms
-before its frame, in which case the match's group sits that many rows above
-the top. One jump, not a held key; `n` again fixes it. Accepted; noted here.
+A search jump lands as a **relative request from the match itself** —
+`{ from: { record: match, line: 0 }, lines: 0 }` — so the match's group starts
+on the pane's top row (which is what the arithmetic did all along; this
+document first said "foot"), and nothing the child appends before the frame
+can move it. The first version landed it as an absolute count computed at the
+keypress and accepted the ≤ 16 ms race as "the match sits that many rows above
+the top; `n` again fixes it". The reviewer pushed back with a probe: two
+records consumed inside the debounce put the match **off the screen** under a
+notice that still said `match 1/1`, and with several matches `n` steps to a
+different one. `bottomOffsetOfRecord` is still computed, for one thing only:
+whether the landing is the tail (`offset − viewHeight <= 0`), which keeps
+IV-0003's match-set rebuild on that path. Scenario 44.
 
 **`render` clears the request, not the pane.** A frame that returns before it
 composes the conversation — nothing selected, a workflow coordinator shell —
@@ -376,6 +393,18 @@ file, and is answered on the file that is there: its start) while a relative
 one, measured from a place that no longer exists, is dropped together with the
 pages it loaded on the way. Scenario 40.
 
+The second review then showed the tail branch is not enough on its own: **a
+frame that cannot build has no tail branch.** Pages loaded by `g`'s reattach,
+the file renamed away inside the debounce, the frame drawn — "no longer on
+disk", following, pages held — and, with the file renamed back under the same
+inode, a parked poll that requests no repaint, so the state could sit for the
+list timer's ~5 s. The same through a row whose `status.json` lost its
+`sessionFile` for a scan. So `render` itself, at the one point every frame
+passes, releases whenever the frame ends following: the builder's branch says
+the reasoning, this is the guarantee. The reviewer also showed the release was
+pinned by nothing — reverting it to the old condition passed 42 of 42 — which
+scenario 45 now fixes.
+
 ### A memo is a frame of one attachment
 
 The memo key gains `attachments`. A release or a rewrite replaces every record
@@ -432,7 +461,8 @@ paused (history held). Neither is a fixed number wearing a live label.
 10. **A motion is answered by exactly one frame.** `scrollRequest` is set by a
     key and cleared by the next `render`, on every path through the pane
     including the ones that draw no conversation.
-11. **A frame at the tail releases**, however it got there.
+11. **A frame that ends following ends without pages**, however it got there,
+    whether or not it built.
 12. **An anchored frame is full** whenever the conversation from the place to
     the tail, plus what the walk can reach above it, has `viewHeight` rows.
 13. **A motion cannot be moved by an append.** Its target is a row of a
@@ -450,7 +480,10 @@ paused (history held). Neither is a fixed number wearing a live label.
   `chatOptions` (carries no position), the indicator row (only under a
   conversation), and one line in `render` that clears the request.
   `ScrollRequest` is `{ from?: ChatAnchor; lines }`; `landOnTail()` is the
-  keypress-time tail landing; the memo key also carries `skippedEntries` and
+  keypress-time tail landing and `reachesTail()` decides it off `frameStale`,
+  which `invalidate()` sets (the timer's consuming poll and `x` both go
+  through it now) and a built frame clears; `render` releases on every frame
+  that ends following; the memo key also carries `skippedEntries` and
   `historyCapped`, the marker row's other inputs, which `poll()` can change
   while appending nothing.
 - `src/session-view.ts` — new `ChatAnchor`; `ChatRenderOptions` gains
@@ -537,11 +570,13 @@ Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
 ### Harness scenarios (`npm run test:session-view`)
 
-Thirteen added, 29 → 42. Eight are the fixtures for the decisions above; two
+Seventeen added, 29 → 46. Eight are the fixtures for the decisions above; two
 (38, 39) for what the cold read of the first implementation found, failing at
-`aeca7fc`; three (40–42, plus 38's last assertion) for what the adversarial
-round found, failing at `48d8c45` — each verified in a worktree at that
-commit with this file copied in.
+`aeca7fc`; three (40–42, plus 38's last assertion) for what the first
+adversarial round found, failing at `48d8c45` — each verified in a worktree at
+that commit with this file copied in; four (43–46, plus 41 given teeth) for
+what the second round found, each verified to fail with its own fix reverted
+in a copy of the tree.
 
 **Seven of the first eight fail at `6f6a143`, this branch's parent, and pass here.**
 Verified by copying this file into a worktree at that commit, renaming
@@ -608,11 +643,38 @@ it covers was added in response to a frame that lost the marker.
 41. **A poll between the frame and the key does not turn up into down.**
     Anchored; five records appended and consumed with no frame drawn; `K`.
     The top row moves up by at most one record, never down. At `48d8c45`:
-    45 → 50.
+    45 → 50. The second review showed the first two assertions were satisfied
+    by a `K` that did nothing (an `anchorOffset` of zero passed); it now also
+    asserts the place moved — one row up within the record, or into the one
+    above — and the top row changed.
 42. **A frame is never blank below a conversation that could fill it.**
     Expanded tool groups, three rows up, `x`: the pane is full and shows the
     tail including the reader's record. Then the terminal grows 40 → 60 rows
     under a place: full again.
+
+43. **Two presses in one debounce that reach the tail land there with a
+    read.** Pages held; `d` a frame at a time to within two presses of the
+    tail; a record appended behind the parked cursor; `d` `d` with no frame
+    between. Following, pages released, and the parked line already on
+    screen. Fails with `reachesTail` put back on the memo rule.
+44. **A search landing survives a poll inside the debounce.** Search for
+    MESSAGE-42; five records appended and consumed before the frame; the
+    match is on the top row. Fails with the landing put back to an absolute
+    count.
+45. **A frame that ends following ends without pages, even one that could
+    not build.** `u` `u`; the file replaced by a larger one; `g` (reattaches
+    and holds pages on the replacement); the file renamed away; the frame:
+    "no longer on disk", following, **no pages**. Renamed back, the child's
+    next line arrives. Fails with the `render` release removed.
+46. **A page up lands exactly a page above, on a frame with the marker row
+    in it.** Twenty records; a forward line the pane gives up on, so the
+    marker has something to say without a truncated head; a search landing on
+    MESSAGE-8; `PgUp`. The window's offset in the whole conversation — laid
+    out by the builder itself at the pane's width — is exactly a page less
+    than before. Pins the marker's shift of every span by one for a place
+    that is not the first span, which scenario 37 does not reach; fails with
+    non-first spans shifted by two, a mutation the reviewer showed passed
+    everything else.
 
 IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
 covers the zero-row clamp against the anchor unchanged, and passes — the
@@ -626,11 +688,11 @@ stopped), plus the `poll` action that makes the third reachable.
 
 | | default (60 × 250) | deep (200 × 500) |
 |---|---|---|
-| result | clean | see Revision notes |
-| `anchored` | 4,119 | — |
-| `appendHeldAPlace` | 58 | — |
-| `historyLoaded` / `tailPaused` | 717 / 603 | — |
-| `capped` / `omissionMarker` | 107 / 155 | — |
+| result | clean | clean |
+| `anchored` | 4,119 | 28,986 |
+| `appendHeldAPlace` | 62 | 460 |
+| `historyLoaded` / `tailPaused` | 717 / 603 | 4,704 / 4,178 |
+| `capped` / `omissionMarker` | 107 / 155 | 548 / 742 |
 
 `appendHeldAPlace` is the honest answer to whether the append check has teeth
 — **and it took three versions to become one.** The first compared `frame[2]`
@@ -643,11 +705,16 @@ injected a one-row drift and 20 × 250 stayed clean — and it counted a memo
 compared with itself as coverage, because a write the tail has not consumed
 rebuilds nothing: 681 of its 834 "hits" were that. The third asserts the
 **place itself** — record and line — after an append-only step whenever the
-held record is still resident and the frame's geometry did not flip, then the
-row under it, and counts only frames that were rebuilt. The same injected
-drift now fails 16 times in 20 seeds. Fifty-eight is small; the scenario suite
-carries this invariant (30, 31, 34, 41), and a small honest number beats a
-large one that cannot fail. IV-0003 recorded the same lesson about its fuzz's
+held record is still resident, then the row under it, and counts only frames
+that were rebuilt. The same injected drift now fails 16–17 times in 20 seeds.
+The third version also exempted frames whose `atOldest` flipped, reasoning
+that the marker row and the trailing-blank pop are a legitimate one-row
+shift; the reviewer measured the exemption over 30,000 steps — it fired ten
+times and excused nothing, and dropping it stayed clean — so it is gone. An
+exemption that never bites costs coverage and proves the reasoning behind it
+was never tested. Sixty-two is small; the scenario suite carries this
+invariant (30, 31, 34, 41), and a small honest number beats a large one that
+cannot fail. IV-0003 recorded the same lesson about its fuzz's
 first two runs; the argument for keeping the fuzz is unchanged: the assertions
 need the scrutiny their subject gets.
 
@@ -680,8 +747,11 @@ whole script are shown as a range because one run does not separate 2.4 from
 | search jump at that depth, cache warm from `g` | 15 – 17 ms | 15 – 18 ms |
 | `G` back to the tail | 2 ms | 2 ms |
 
-The "after" column was re-measured after the walk change (scenario 42's fix):
-the frame while stopped is 2.43 – 2.56 ms, unchanged. The first version of
+The "after" column was re-measured after the walk change (scenario 42's fix)
+and again after the second round (relative requests, the search landing, the
+`render` release): the frame while stopped is 2.24 – 2.56 ms, `g` cold
+1549 – 1595 ms, warm 1.5 ms / 3.8 – 4.1 ms rebuilt, the jump 17 – 18 ms, `G`
+2 ms — unchanged throughout. The first version of
 this table called the jump "cold"; after `g` every record it walks is cached,
 and the reviewer's 1.8 ms cold-jump figure is not in tension with these. The
 "warm" row was one number; the reviewer measured 3.3 ms and this measured 1.5,
@@ -773,7 +843,12 @@ each says what it rests on.
 
 **Is there a path that sets `follow` without clearing the place, or clears the
 place without releasing pages?** `follow` is a getter over the two position
-fields, so the first half cannot happen by construction. Every path that
+fields, so the first half cannot happen by construction. As for the second:
+after the first round the answer below stood on the builder's tail branch, and
+the second round found two frames with no tail branch — the file gone, or the
+row's `sessionFile` gone, inside the debounce after a paging reattach — so the
+guarantee moved to `render` (scenario 45); what follows is kept as the history
+of the argument. Every path that
 clears a place releases or has nothing to release: the width change, `G`,
 `scrollChat` reaching zero and `jumpToMatch` landing on the tail all call
 `releaseHistory` (via `returnToTail`); the builder-reported tail branch calls
@@ -880,5 +955,29 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
   warm-`g` and "cold jump" labels, and `AGENTS.md`'s "fifteenth". The
   reviewer's numbers (drift table, `g` cold, `G`, no cost regression)
   reproduced this document's.
+- Adversarial round two: the same reviewer, against the fixed commit, with
+  the four questions. Four findings and four answers, all acted on:
+  - **A held `d` reached the tail through the builder** and released without
+    reading (answering Q2: the memo is cleared by a keypress, not only by a
+    poll or `x`; the justification "a stale frame means a poll just
+    consumed" was false). `frameStale` replaces the memo rule. Scenario 43.
+  - **The search landing's race put the match off the screen** at two
+    appended records, under `match 1/1` — pushback on what this document had
+    accepted. The landing is a place now. Scenario 44.
+  - **Invariant 11 was pinned by nothing** — reverting the unconditional
+    release passed 42 of 42 — and (answering Q1) two non-building frames can
+    end following with pages held, one of them for ~5 s. `render` releases on
+    every frame that ends following. Scenario 45.
+  - **Scenario 41 passed against a motion that did nothing.** It asserts the
+    place moved now.
+  - Q3: the walk's over-walk is bounded, measured at 11 rows worst over 13,923
+    builds. Q4: the fuzz's `atOldest` exemption fired ten times in 30,000
+    steps and excused nothing; dropped. And a mutation the reviewer showed
+    passed everything — the marker shifting non-first spans by two — now has
+    scenario 46.
+  - Two hypotheses left as noted: a `d` whose `from` record is trimmed inside
+    the debounce lands at the top (the accepted trim jump, one frame early);
+    the tail-landing check is one row off if the `reason` row appears
+    between frames while the memo lives (cosmetic).
 - The pi-subagents gauntlet with escalating third-party models has not been
   run. The review plan above stands.

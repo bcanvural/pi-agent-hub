@@ -127,14 +127,13 @@ function run(seed: number, steps: number): void {
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
-		chatMemo?: { lines: string[]; atOldest: boolean };
+		chatMemo?: { lines: string[] };
 		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
 	/** What the last frame put at the top of the pane, and the place it was
 	 * holding when it did. An append must move neither. */
 	let heldRow: string | undefined;
 	let heldLines: string[] | undefined;
-	let heldAtOldest: boolean | undefined;
 	let heldWidth = 0;
 	let heldAnchor: { record: object; line: number } | undefined;
 	const recent: string[] = [];
@@ -290,17 +289,20 @@ function run(seed: number, steps: number): void {
 			// the tail has not consumed rebuilds nothing.
 			//
 			// So: after an append-only step, if the record the reader held is
-			// still resident and the frame's geometry did not flip (`atOldest`
-			// turning on adds the marker row and drops trailing blanks, which is
-			// a legitimate one-row shift), the PLACE must be the same — record
-			// and line — and then the row under it. Coverage counts only frames
-			// that were actually rebuilt.
+			// still resident, the PLACE must be the same — record and line — and
+			// then the row under it. Coverage counts only frames that were
+			// actually rebuilt. A third version exempted frames whose `atOldest`
+			// flipped, reasoning that the marker row and the trailing-blank pop
+			// are a legitimate one-row shift; measured over 30,000 steps the
+			// exemption fired ten times and excused nothing, and dropping it
+			// stayed clean, so it is gone: an exemption that never bites costs
+			// coverage and proves the reasoning was never tested.
 			const appendOnly = action.startsWith("child wrote") || action === "half a line flushed" || action === "poll";
 			const anchor = state.chatAnchor;
 			const topRow = state.chatMemo?.lines[0];
 			const rebuilt = state.chatMemo !== undefined && state.chatMemo.lines !== heldLines;
 			const heldResident = heldAnchor !== undefined && state.tail !== undefined && state.tail.records.includes(heldAnchor.record as never);
-			if (appendOnly && heldResident && width === heldWidth && state.chatMemo?.atOldest === heldAtOldest) {
+			if (appendOnly && heldResident && width === heldWidth) {
 				if (anchor === undefined || anchor.record !== heldAnchor!.record || anchor.line !== heldAnchor!.line) {
 					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `the place changed: line ${heldAnchor!.line} → ${anchor === undefined ? "following" : `line ${anchor.line}${anchor.record === heldAnchor!.record ? "" : " of another record"}`}`);
 				} else if (topRow !== heldRow) {
@@ -309,7 +311,6 @@ function run(seed: number, steps: number): void {
 			}
 			heldRow = topRow;
 			heldLines = state.chatMemo?.lines;
-			heldAtOldest = state.chatMemo?.atOldest;
 			heldWidth = width;
 			heldAnchor = anchor === undefined ? undefined : { record: anchor.record, line: anchor.line };
 			// The parking rule. Following while pages are held means the forward

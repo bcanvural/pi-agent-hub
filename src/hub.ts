@@ -317,6 +317,17 @@ export class AgentHubComponent {
 	 * but a motion is a delta against the frame the reader was looking at, and
 	 * the indicator counts what that frame had below it. */
 	private lastScroll = 0;
+	/** Whether `lastScroll` still describes the frame on screen. Set by
+	 * `invalidate()` — the timer's consuming poll, `x` changing every group's
+	 * height — and cleared when a frame is built. A keypress that only asks
+	 * for a motion clears the memo but not this: the frame's numbers are still
+	 * true, only the place asked for changed. So a second press inside pi's
+	 * render debounce can still know it reaches the tail and land there with a
+	 * read; the first version trusted the count only while the memo lived, so
+	 * a held `d` with pages held reached the tail through the builder, which
+	 * releases without reading, and the parked child's newest line waited for
+	 * the next poll. */
+	private frameStale = false;
 	private expandedTools = false;
 	private tail: SessionTail | undefined;
 	private chatMemo: ChatMemo | undefined;
@@ -919,7 +930,7 @@ export class AgentHubComponent {
 	private pollTail(): void {
 		if (this.disposed) return;
 		if (this.tail?.poll()) {
-			this.chatMemo = undefined;
+			this.invalidate();
 			this.tui.requestRender();
 		}
 		this.pollLiveOutput();
@@ -1090,7 +1101,15 @@ export class AgentHubComponent {
 		this.chatAnchor = undefined;
 		this.scrollRequest = undefined;
 		this.lastScroll = 0;
+		this.frameStale = false;
 		this.chatMemo = undefined;
+	}
+
+	/** Whether a motion of `lines` rows (negative: down) from the place the
+	 * reader holds reaches the tail — knowable at the keypress only while the
+	 * last frame's count of what was below it is still true. */
+	private reachesTail(lines: number): boolean {
+		return !this.frameStale && this.lastScroll + lines <= 0;
 	}
 
 	/** Whether the pane is sitting on the newest line and moving with it.
@@ -1545,16 +1564,18 @@ export class AgentHubComponent {
 		// MAX_RECORDS, and the alternative is a scroll position that lies.
 		const offset = bottomOffsetOfRecord(this.tail, recordIndex, this.lastChatWidth || 80, this.chatOptions());
 		if (offset === undefined) return;
-		// The match's own group starting on the pane's top row, as before —
-		// `offset` reaches through that group, so `offset − viewHeight` puts
-		// its first row at the top. The frame this asks for turns that quantity
-		// into the anchor that holds it there while the child keeps writing.
+		// The match's own group starting on the pane's top row, as before. The
+		// raw count decides only whether that is the tail; the landing itself
+		// is the place — a request FROM the match, moved by nothing — because a
+		// count is a distance to a bottom the child owns: a poll inside the
+		// render debounce shifted an absolute landing by two records and the
+		// match was off the screen under a notice that said "match 1/1".
 		const target = Math.max(0, offset - this.lastChatHeight);
 		// Landing on the tail is landing on the tail, however the reader got
 		// there: the pages go back, or following would be following a parked
 		// cursor.
 		if (target > 0) {
-			this.scrollRequest = { lines: target };
+			this.scrollRequest = { from: { record, line: 0 }, lines: 0 };
 		} else {
 			const fromNewest = this.searchMatches.length - 1 - this.searchCursor;
 			this.resetChatPosition();
@@ -1680,7 +1701,7 @@ export class AgentHubComponent {
 				this.scrollRequest = { from: this.chatAnchor, lines: this.scrollRequest.lines };
 			}
 			this.expandedTools = !this.expandedTools;
-			this.chatMemo = undefined;
+			this.invalidate();
 			this.tui.requestRender();
 			return;
 		}
@@ -1894,21 +1915,23 @@ export class AgentHubComponent {
 		const pending = this.scrollRequest;
 		if (pending !== undefined) {
 			// Two presses before one frame accumulate on each other, which is
-			// what a held key does. An absolute one that accumulates to the tail
-			// is at the tail.
+			// what a held key does. Either kind that accumulates to the tail is
+			// at the tail — a relative one only while the frame's count is still
+			// true, which a keypress does not change.
 			const lines = pending.lines + delta;
-			if (pending.from === undefined && lines <= 0) return this.landOnTail();
+			if (pending.from === undefined ? lines <= 0 : this.reachesTail(lines)) return this.landOnTail();
 			this.scrollRequest = { ...pending, lines };
 		} else if (this.chatAnchor !== undefined) {
 			// From the place, not from `lastScroll`: that number is the last
-			// frame's, and a poll may have moved the bottom since. When the frame
-			// IS current — the memo is still valid — a downward motion that reaches
-			// the tail is known here, and lands there now rather than a frame
-			// later, so the read that makes the tail the tail happens on the
-			// keypress (G's rule). With the frame stale, the builder decides, and
-			// its tail branch releases; a stale frame while anchored means a poll
-			// just consumed, which means no pages were held to release.
-			if (delta < 0 && this.chatMemo !== undefined && this.lastScroll + delta <= 0) return this.landOnTail();
+			// frame's, and a poll may have moved the bottom since. While it is
+			// still true, a downward motion that reaches the tail is known here,
+			// and lands there now rather than a frame later, so the read that
+			// makes the tail the tail happens on the keypress (G's rule). Once
+			// it is stale, the builder decides, and its tail branch releases
+			// without reading — which is safe after a consuming poll, because a
+			// consuming poll means no pages were held, and half a second late
+			// after `x` with pages held, which is the one accepted case.
+			if (this.reachesTail(delta)) return this.landOnTail();
 			this.scrollRequest = { from: this.chatAnchor, lines: delta };
 		} else {
 			// Following: the base is the tail, which cannot be stale. Down from
@@ -2124,6 +2147,14 @@ export class AgentHubComponent {
 		// be, which no later keypress clears — the fuzz walked into exactly
 		// that through a scope toggle.
 		this.scrollRequest = undefined;
+		// The invariant's choke point: a frame that ends following ends without
+		// pages, whether or not it built. The pane can arrive here holding pages
+		// under no place — the file vanished, or the row lost its session file,
+		// inside the debounce after a paging reattach — and a frame that did not
+		// build has no tail branch to release them. The builder's tail branch
+		// says the same thing where the reasoning lives; this is the guarantee.
+		// A release with none held is a boolean check.
+		if (this.follow) this.tail?.releaseHistory();
 		const separator = this.theme.fg("borderMuted", "│");
 		for (let index = 0; index < bodyHeight; index++) {
 			const inner = `${pad(listLines[index] ?? "", listWidth)} ${separator} ${pad(chatLines[index] ?? "", chatWidth)}`;
@@ -2594,6 +2625,7 @@ export class AgentHubComponent {
 					this.tail.releaseHistory();
 				}
 				this.lastScroll = built.scroll;
+				this.frameStale = false;
 				this.chatMemo = {
 					attachments: this.tail.attachments,
 					recordCount: this.tail.records.length,
@@ -2644,8 +2676,13 @@ export class AgentHubComponent {
 		return [truncateToWidth(header, width), ...reason, "", ...view.slice(0, paneHeight)];
 	}
 
+	/** What the last frame showed may no longer be what would be drawn: the
+	 * records changed, or every group's height did. Distinct from a keypress
+	 * clearing the memo to ask for a different place, which leaves the frame's
+	 * numbers true. */
 	invalidate(): void {
 		this.chatMemo = undefined;
+		this.frameStale = true;
 	}
 
 	dispose(): void {
