@@ -1,7 +1,7 @@
 # IV-0004 — Content-Anchored Scroll
 
-**Status:** implemented  
-**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed four times before the gauntlet: a cold read of the diff (four defects), then three adversarial rounds by a second model with probes and a live exchange (five defects; four more plus two of this document's justifications shown false; then one defect in the fixes themselves). The prescribed `pi-subagents` gauntlet is running; round 1 is recorded in the Revision notes. All findings reproduced, fixed, and pinned  
+**Status:** implemented; gauntlet complete  
+**Review status:** design: drafted from a headless reproduction (see Evidence); implementation: complete — 17 new scenarios, 3 new fuzz invariants, before/after measured, smoke-tested through a real pi; reviewed four times before the gauntlet, then three gauntlet rounds and a fallback challenge: a cold read of the diff (four defects), then three adversarial rounds by a second model with probes and a live exchange (five defects; four more plus two of this document's justifications shown false; then one defect in the fixes themselves). The prescribed `pi-subagents` gauntlet is running; round 1 is recorded in the Revision notes. All findings reproduced, fixed, and pinned  
 **Root:** this document  
 **Scope:** where the chat pane's viewport sits while the reader is not following, and what moves it
 
@@ -590,7 +590,7 @@ Before this initiative the top row reads 0, 5, 10, 15. After it, 0, 0, 0, 0.
 
 ### Harness scenarios (`npm run test:session-view`)
 
-Eighteen added, 29 → 47. Eight are the fixtures for the decisions above; two
+Twenty-one added, 29 → 50. Eight are the fixtures for the decisions above; two
 (38, 39) for what the cold read of the first implementation found, failing at
 `aeca7fc`; three (40–42, plus 38's last assertion) for what the first
 adversarial round found, failing at `48d8c45` — each verified in a worktree at
@@ -710,6 +710,22 @@ it covers was added in response to a frame that lost the marker.
     tail, a few records below the match. Then `J`: the match's own group.
     From a place near the tail, search then `x`: the match still on screen.
     Before the fix the first landed on the tail with the jump discarded.
+49. **A frame whose own release outdated it is not cached.** The zero-row
+    shape past the reach ceiling: `g`, and the build reaches the tail and
+    releases inside itself. The rows drawn describe the tail that had the
+    pages, so they say `y copies the path`; the frame keeps no cache of
+    itself, and the next one offers the page the tail now allows. Fails
+    without the drop.
+50. **A height change makes the last frame's count untrustworthy for a
+    landing.** A place with the count current, then `x`, then a `d` that would
+    reach the tail under the old heights. The place survives. Catches both of
+    the fallback's surviving mutations — ignoring `frameStale`, and `x`
+    clearing the memo without marking the count stale.
+48. **An entry the pane gave up on reaches the marker without a keypress.**
+    Four records, so the window reaches the oldest and a marker can be drawn
+    at all; five 1 MiB appends with no newline, each poll returning false and
+    clearing no memo; one render, which must admit the entry. Fails with the
+    cache's `skippedEntries` term removed.
 
 IV-0003 scenario 12 (`a conversation that draws no rows cannot park the tail`)
 covers the zero-row clamp against the anchor unchanged, and passes — the
@@ -745,6 +761,7 @@ and `memo.scroll === lastScroll` (set in the same block; never fired in
 | result | clean | clean |
 | `anchored` | 4,119 | 28,986 |
 | `appendHeldAPlace` | 62 | 460 |
+| re-resolves checked | 4,119 | 28,986 |
 | `historyLoaded` / `tailPaused` | 717 / 603 | 4,704 / 4,178 |
 | `capped` / `omissionMarker` | 107 / 155 | 548 / 742 |
 
@@ -1109,6 +1126,36 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
     justified, so it goes rather than gaining a fixture it does not deserve.
   - Docs: this document claimed both terms could change through a non-appending
     poll. Only `skippedEntries` can.
+- **Gauntlet round 3, fallback challenge.** Round 3's child had completed and
+  was not resumable, so the prescribed exchange ran as a same-tier fallback —
+  a fresh `gpt-5.6-sol` at high thinking, given two questions rather than a
+  review. Recorded as a fallback, not as the original reviewer answering.
+  - **It broke this document's argument for deleting the `historyCapped` cache
+    key** — with a reproduction, which is the standard this initiative holds
+    itself to. On the zero-row shape past the reach ceiling, the build reaches
+    the tail and releases *inside itself*: the rows it drew describe a tail
+    that had pages, so the marker offers the handoff, while the tail a moment
+    later allows a page.
+  - The fix is neither restoring the key nor keeping the ordering. The rows
+    are drawn and **not cached**: a frame whose own release outdated it keeps
+    no memory of itself, so the next frame redraws from what is true.
+    Restoring the key would not have helped — the key is captured after the
+    release, so it would have matched — and the reviewer's own sweep confirms
+    it: adding `historyCapped` back passes both harnesses because it only adds
+    invalidation. The correction used to depend on the indicator row changing
+    the viewport height on that transition, which is luck rather than a rule.
+    Scenario 49.
+  - **The mutation sweep the round-3 brief asked for, done breadth-first**: 20
+    decisions mutated, each run against both harnesses. Seventeen were caught.
+    Three survived, and two were real: ignoring `frameStale` in the
+    keypress-time tail landing, and `x` clearing the cache without marking the
+    count stale. They are the same decision — whether the last frame's count of
+    what is below it can still be trusted — and scenario 50 pins both. The
+    third "survivor" was adding `historyCapped` back, which is the confirmation
+    above rather than a finding.
+  - Also shipped from this round: a fuzz invariant that the marker offers the
+    move the tail actually allows, which is honest labels (AGENTS.md 6) stated
+    executably.
 - Adversarial round three: the same reviewer, against the round-two commit,
   asked only what it could break in the round-two changes. One finding, in
   those changes: the keypress-time tail landing and the `x` re-base assumed a
@@ -1119,6 +1166,14 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
   confirmed the raw-versus-builder disagreement in the search landing's tail
   decision predates the relative landing (recorded above, not fixed), and
   found the `frameStale` sites and the `render` release otherwise sound.
-- The gauntlet is in progress against the escalating tiers the installed
-  catalogue provides; rounds are recorded above as they close. The review plan
-  above stands for what is left of it.
+- The gauntlet is complete: three rounds against the escalating tiers the
+  installed catalogue provides (`AGENTS.md` names `deepseek-v4-flash`,
+  `gemini-3.7-flash` and `gpt-5.6-sol`; the first two have moved on to
+  `deepseek-flash` and `gemini-3.8-flash`), each with a discussion pass, the
+  third as a fallback challenge because its child could not be resumed.
+  **No gauntlet round found a defect in the code.** All four rounds found
+  defects in the harness or in this document: four assertions that could not
+  fail, two unpinned decisions, one cache key that was load-bearing and
+  unpinned, one that was not load-bearing at all, one argument in this
+  document that was wrong, and several sentences that described what was tried
+  rather than what was built.

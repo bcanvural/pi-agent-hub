@@ -317,6 +317,19 @@ function run(seed: number, steps: number): void {
 				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
 			}
 			if (state.lastScroll < 0) violation(step, action, "the count below the frame is never negative", `${state.lastScroll}`);
+			// Honest labels (AGENTS.md 6): the marker offers the move the tail
+			// actually allows. A frame drawn while pages were held describes a
+			// tail that no longer has them the moment it releases, and the
+			// marker's last clause is built from exactly that — so a cached
+			// frame can go on telling the reader paging is exhausted when a
+			// page is what they can now ask for.
+			if (state.tail !== undefined && (text.includes("scroll up for more") || text.includes("y copies the path"))) {
+				const offersPage = text.includes("scroll up for more");
+				const allowsPage = state.tail.truncatedHead && !state.tail.historyCapped;
+				if (offersPage !== allowsPage) {
+					violation(step, action, "the marker offers the move the tail allows", `offers=${offersPage} truncatedHead=${state.tail.truncatedHead} capped=${state.tail.historyCapped}`);
+				}
+			}
 			// A motion is answered by exactly one frame, and that frame has been
 			// drawn. The parking check above only catches a request left set
 			// while `lastScroll` is 0; an anchored pane whose request a frame

@@ -2590,6 +2590,7 @@ export class AgentHubComponent {
 			body.push(dim("(retention may have pruned it)"));
 		} else {
 			drewConversation = true;
+			let releasedDuringBuild = false;
 			const liveStamp = liveLines.length > 0 ? (this.liveOutput?.stamp ?? "") : "";
 			const memoValid =
 				request === undefined &&
@@ -2637,7 +2638,16 @@ export class AgentHubComponent {
 					// hole a rewrite-during-`g` fell through. Free otherwise:
 					// the reattaching read is the next poll's.
 					this.chatAnchor = undefined;
-					this.tail.releaseHistory();
+					// These lines describe a tail that had pages; the release
+					// makes that false a moment later, and the marker row is
+					// built from it — so the frame says paging is exhausted
+					// when a page is exactly what the reader can now ask for.
+					// Caching it would keep that label until some unrelated key
+					// field moved. Today the reserved indicator row changes the
+					// viewport height on this very transition and forces a
+					// rebuild anyway; that is luck, not a rule, and a gauntlet
+					// reviewer built the frame where the two disagree.
+					if (this.tail.releaseHistory()) releasedDuringBuild = true;
 				}
 				this.lastScroll = built.scroll;
 				this.frameStale = false;
@@ -2657,8 +2667,12 @@ export class AgentHubComponent {
 					atOldest: built.atOldest,
 				};
 			}
-			body.push(...this.chatMemo!.lines);
-			if (this.chatMemo!.lines.length === 0) {
+			const drawn = this.chatMemo!.lines;
+			// Built against a tail this frame then changed: draw the rows, keep
+			// no cache of them, so the next frame redraws from what is true now.
+			if (releasedDuringBuild) this.chatMemo = undefined;
+			body.push(...drawn);
+			if (drawn.length === 0) {
 				// Offer the revive only where `s` actually revives: a parked or
 				// merely quiet child is alive, and telling the reader to revive
 				// one is the same lie the row above no longer tells.

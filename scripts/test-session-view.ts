@@ -2002,5 +2002,94 @@ await scenario("an entry the pane gave up on reaches the marker without a keypre
 	}
 });
 
+// 49 ── Gauntlet round 3, fallback challenge. A frame built while pages were
+// held describes a tail that the same frame then releases, and the marker's
+// last clause is built from exactly that — so the rows say "paging is
+// exhausted, copy the path" at the instant a page is what the reader can ask
+// for. Correcting itself depended on the indicator row changing the viewport
+// height on that transition, which is luck rather than a rule. The frame is
+// drawn and not cached, so the next one redraws from what is true.
+await scenario("a frame whose own release outdated it is not cached", root => {
+	const file = path.join(root, "released.jsonl");
+	// IV-0003's zero-row shape, which is what reaches the release inside a
+	// build: results whose calls are not resident draw nothing, so the window
+	// has nowhere to scroll and the place collapses to the tail. Past the
+	// reach ceiling, so `g` stops with history still above it — a fixture that
+	// reaches byte zero has no marker at all and proves nothing.
+	const lines = [JSON.stringify({ type: "session-info", id: "released" })];
+	for (let index = 0; index < 2200; index++) {
+		lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `orphan-${index}`, content: [{ type: "text", text: `r${index}` }] }, padding: "p".repeat(1000) }));
+	}
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "released", "running");
+	const state = hub as unknown as { chatMemo?: unknown; tail: { truncatedHead: boolean; historyCapped: boolean; historyLoaded: boolean } };
+	const offer = (frame: string): string => frame.includes("y copies the path") ? "handoff" : frame.includes("scroll up for more") ? "page" : "none";
+	try {
+		hub.render(120);
+		hub.handleInput("g");
+		const drawn = hub.render(120).join("\n");
+		assert(!state.tail.historyLoaded, "the build reached the tail and handed the pages back");
+		assert(state.tail.truncatedHead, "with history still above, so a marker is drawn at all");
+		assert.equal(offer(drawn), "handoff", "and those rows describe the tail that had the pages");
+		assert.equal(state.chatMemo, undefined, "so the frame keeps no cache of itself");
+
+		const frame = hub.render(120).join("\n");
+		assert.equal(offer(frame), "page", "and the next frame offers the page the tail now allows");
+	} finally {
+		hub.dispose();
+	}
+});
+
+// 50 ── Gauntlet round 3, fallback challenge, survivors 1 and 2. Both are the
+// same decision: whether the last frame's count of what was below it can still
+// be trusted at the keypress. `x` changes every group's height, so the count it
+// produced is not the count the new heights would produce — which is why `x`
+// goes through `invalidate()` and not a bare memo clear, and why `reachesTail`
+// consults `frameStale` rather than `lastScroll` alone. Both mutations survived
+// 49 scenarios and the fuzz.
+await scenario("a height change makes the last frame's count untrustworthy for a landing", root => {
+	const file = path.join(root, "stale-count.jsonl");
+	// Tool groups that grow when expanded, and enough of them to page: the
+	// landing has to be one the reader could plausibly reach with pages held.
+	const lines = [JSON.stringify({ type: "session-info", id: "stale-count" })];
+	for (let index = 0; index < 400; index++) {
+		lines.push(JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `MESSAGE-${index}` }, { type: "toolCall", id: `call-${index}`, name: "read", arguments: { filePath: `/tmp/read-${index}.txt` } }] }, padding: "p".repeat(6000) }));
+		lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: `call-${index}`, content: [{ type: "text", text: Array.from({ length: 20 }, (_, row) => `out-${index}-${row}`).join("\n") }] } }));
+	}
+	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const hub = hubFor(file, root, "stale-count", "running");
+	const state = hub as unknown as { follow: boolean; lastScroll: number; frameStale: boolean; tail: { historyLoaded: boolean } };
+	try {
+		hub.render(120);
+		// A place a little way up, with the frame's count current.
+		hub.handleInput("u");
+		hub.render(120);
+		assert.equal(state.follow, false, "the reader holds a place");
+		assert.equal(state.frameStale, false, "and the frame's count is current");
+		const beforeToggle = state.lastScroll;
+		assert(beforeToggle > 0, "with something below it");
+
+		// Expanding changes every group's height, so that count describes a
+		// layout that no longer exists — even though no record moved.
+		hub.handleInput("x");
+		assert.equal(state.frameStale, true, "expanding marks the count as no longer describing the frame");
+
+		// A downward motion big enough to reach the tail under the OLD count
+		// but not under the new one. Trusting the old count lands on the tail;
+		// the place has to survive instead.
+		hub.handleInput("d");
+		hub.render(120);
+		assert.equal(state.follow, false, "so a motion measured against it does not land on the tail");
+		assert.equal(state.frameStale, false, "and the frame that answered it is current again");
+
+		// And the pane still agrees with itself.
+		assert.equal(state.follow, state.lastScroll === 0, "following is exactly having nothing below the frame");
+	} finally {
+		hub.dispose();
+	}
+});
+
 fs.rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\nALL ${passed.length} SESSION VIEW SCENARIOS PASSED`);
