@@ -713,9 +713,28 @@ release now happens in the builder-reported branch instead of the old clamp.
 
 ### Fuzz (`npm run fuzz:session-view`)
 
-Three invariants added (following is exactly having nothing below the frame;
-an anchor names a resident record; an append does not move a reader who has
-stopped), plus the `poll` action that makes the third reachable.
+Five invariants added: following is exactly having nothing below the frame; an
+anchor names a resident record; an append does not move a reader who has
+stopped; a motion is answered by exactly one frame; and **a re-resolved frame
+is the same frame** — this document's fixed-point claim, executable. Plus the
+`poll` action that makes the third reachable.
+
+The last two came from the gauntlet's first round. The re-resolve forces a
+rebuild on every anchored step and checks that the place, the scroll and every
+line come back identical; an unchanged memo is a hit by definition and proves
+nothing, which is precisely how scenario 37 passed with the marker convention
+deleted. It catches that mutation 22 times in 20 seeds. Its one trap, hit
+while implementing it: the append check's coverage counter reads "was this
+frame rebuilt", so capturing the bookkeeping before the forced rebuild made
+every anchored step look rebuilt and put the honest 62 back up to 843 — the
+same false coverage two earlier rounds were spent removing. The bookkeeping is
+recorded after the re-resolve.
+
+Not shipped, on the round-1 reviewer's own advice: an independent
+rebuild-and-compare check (needs the pane's chat width, its memo height and an
+exactly equivalent options object, and caught nothing the re-resolve did not)
+and `memo.scroll === lastScroll` (set in the same block; never fired in
+60 × 500).
 
 | | default (60 × 250) | deep (200 × 500) |
 |---|---|---|
@@ -1010,6 +1029,33 @@ rule and the reason it exists. Scenario 36 pins the rewrite half.
     the debounce lands at the top (the accepted trim jump, one frame early);
     the tail-landing check is one row off if the `reason` row appears
     between frames while the memo lives (cosmetic).
+- **Gauntlet round 1** — the prescribed `pi-subagents` reviewer, at the
+  cheapest tier (`opencode-go/deepseek-flash` at max thinking; `AGENTS.md`
+  names `deepseek-v4-flash`, which the installed catalogue has moved past).
+  No defect in the code. Two in the harness, both assertions that could not
+  fail, found the way this brief asked for: by mutating a decision this
+  document calls load-bearing and watching all 47 scenarios and the fuzz pass.
+  - **Scenario 37 asserted against the memo.** Rendering three times reads the
+    cache three times, so the resolve it exists to exercise never ran; the
+    `line = −1` convention could be deleted outright. Each frame is forced
+    through a rebuild now, and the place is asserted, not the marker's text.
+  - **Scenario 33 could not tell "at the top" from "on screen".** With the `x`
+    snap deleted the reader lands four rows into expanded output with their
+    record above the fold — still drawn further down, so it passed.
+  - Docs: IV-0003's superseded note (mine, written before the work) described
+    the pane-side resolve that was tried and abandoned; the README did not
+    name the trim limitation.
+  - In discussion it argued the marker case belongs in the scenario suite
+    rather than a new fuzz shape — on a capped session the marker anchor names
+    the front record, which the trim always eats, so the append check's
+    exemption applies every time and no writer shape can change it — and
+    recommended the re-resolve invariant above, with the spec it had already
+    debugged. Both accepted.
+  - Its own checks that held: the builder's resolve over 75,360 generated
+    builds, the state machine under its fuzz plus four added invariants at
+    60 × 500, and a per-frame `groupLines` count showing no cost regression
+    against the parent commit (following 8/8, two half-pages up 15/15, `g`
+    400/400, `g` with appends 400/400).
 - Adversarial round three: the same reviewer, against the round-two commit,
   asked only what it could break in the round-two changes. One finding, in
   those changes: the keypress-time tail landing and the `x` re-base assumed a

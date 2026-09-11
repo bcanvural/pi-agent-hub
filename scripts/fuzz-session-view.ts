@@ -127,7 +127,8 @@ function run(seed: number, steps: number): void {
 		follow: boolean;
 		searchMatches: object[];
 		searchCursor: number;
-		chatMemo?: { lines: string[] };
+		scrollRequest?: { from?: object; lines: number };
+		chatMemo?: { lines: string[]; anchor?: { record: object; line: number } };
 		tail?: { historyLoaded: boolean; historyCapped: boolean; truncatedHead: boolean; skippedEntries: number; records: unknown[]; poll: () => boolean };
 	};
 	/** What the last frame put at the top of the pane, and the place it was
@@ -309,10 +310,6 @@ function run(seed: number, steps: number): void {
 					violation(step, action, "an append does not move a reader who has stopped (IV-0004)", `top row moved: ${JSON.stringify((heldRow ?? "").slice(0, 40))} → ${JSON.stringify((topRow ?? "").slice(0, 40))}`);
 				} else if (rebuilt && (topRow ?? "").trim().length > 0) coverage.appendHeldAPlace++;
 			}
-			heldRow = topRow;
-			heldLines = state.chatMemo?.lines;
-			heldWidth = width;
-			heldAnchor = anchor === undefined ? undefined : { record: anchor.record, line: anchor.line };
 			// The parking rule. Following while pages are held means the forward
 			// cursor is stopped and the pane believes it is live: the frozen
 			// transcript three review rounds were spent on.
@@ -320,6 +317,55 @@ function run(seed: number, steps: number): void {
 				violation(step, action, "following must never hold pages", `records=${state.tail.records.length}`);
 			}
 			if (state.lastScroll < 0) violation(step, action, "the count below the frame is never negative", `${state.lastScroll}`);
+			// A motion is answered by exactly one frame, and that frame has been
+			// drawn. The parking check above only catches a request left set
+			// while `lastScroll` is 0; an anchored pane whose request a frame
+			// swallowed without answering escapes it.
+			if (state.scrollRequest !== undefined) {
+				violation(step, action, "a motion is answered by exactly one frame", `request of ${state.scrollRequest.lines} rows outlived its frame`);
+			}
+			// IV-0004's fixed-point claim, executable: a frame with no keypress
+			// and no append draws the same frame, from the same place.
+			//
+			// Forced through a rebuild, because an unchanged memo is a hit by
+			// definition and proves nothing — which is exactly how scenario 37
+			// passed with the marker-row convention deleted, and why the
+			// gauntlet round that found it recommended this check. Guarded on
+			// being anchored rather than on the marker: `-1` is the case that
+			// escaped, `> 0` would catch a group-shrink drift, `0` a wrong
+			// record. Nothing needs restoring on success — the redraw is
+			// byte-identical, `invalidate()` sets `frameStale` and the build
+			// clears it — so the bookkeeping above still describes the frame the
+			// step actually drew.
+			if (state.chatAnchor !== undefined && state.chatMemo !== undefined && state.chatMemo.lines.length > 0) {
+				const placeBefore = state.chatAnchor;
+				const scrollBefore = state.lastScroll;
+				const drawn = state.chatMemo.lines.join("\n");
+				try {
+					hub.invalidate();
+					hub.render(width);
+				} catch (error) {
+					violation(step, action, "render must never throw (invariant 1)", `on a forced re-resolve: ${(error as Error).message}`);
+					break;
+				}
+				const after = state.chatMemo;
+				const place = state.chatAnchor as { record: object; line: number } | undefined;
+				if (after === undefined || after.lines.join("\n") !== drawn
+					|| place === undefined || place.record !== placeBefore.record || place.line !== placeBefore.line
+					|| state.lastScroll !== scrollBefore) {
+					violation(step, action, "a re-resolved frame is the same frame (IV-0004)",
+						`place ${placeBefore.line}/${scrollBefore} → ${place === undefined ? "following" : `${place.line}/${state.lastScroll}`}; top ${JSON.stringify(drawn.split("\n")[0]?.slice(0, 40))} → ${JSON.stringify(after?.lines[0]?.slice(0, 40))}`);
+				}
+			}
+			// Recorded last, so it describes the frame that is now current. The
+			// re-resolve above rebuilds the memo, and capturing before it made
+			// every anchored step look rebuilt to the next one's append check —
+			// which put its coverage count back to counting comparisons that
+			// prove nothing, the defect two rounds were spent removing.
+			heldRow = state.chatMemo?.lines[0];
+			heldLines = state.chatMemo?.lines;
+			heldWidth = width;
+			heldAnchor = state.chatAnchor === undefined ? undefined : { record: state.chatAnchor.record, line: state.chatAnchor.line };
 			// The cursor is an index into a set the tail can shorten under it, so
 			// pressing n/N proves nothing unless where it lands is checked. Only
 			// after a jump: between jumps the set is allowed to hold records the
